@@ -1,0 +1,61 @@
+/**
+ * LEONIE 4.0 – Competence & Evaluation System Types
+ * Defines the 5 competence levels, strict evidence records, decay scoring, and spaced repetition.
+ */
+
+export type CompetenceLevel = 'unknown' | 'learned' | 'applied' | 'verified' | 'mastered';
+
+export interface AppliedTaskEv {
+  taskId: string;
+  date: string;
+  success: boolean;
+  notes?: string;
+}
+
+export interface VerifiedQuizEv {
+  quizId: string;
+  date: string;
+  score: number;
+  mode: string;
+}
+
+export interface TransferEvalEv {
+  evaluationId: string;
+  date: string;
+  transferScore: number;
+}
+
+export interface MistakeLogEv {
+  date: string;
+  mistake: string;
+  correction: string;
+}
+
+export interface KnowledgeCompetenceRecord {
+  level: CompetenceLevel;
+  explainedAt?: string;
+  appliedTasks: AppliedTaskEv[];
+  verifiedQuizzes: VerifiedQuizEv[];
+  transferEvaluations: TransferEvalEv[];
+  lastReviewedAt: string;
+  reviewCount: number;
+  decayScore: number; // 0.0 (fresh) to 1.0 (stale)
+  confidenceGrade: number; // 0..100
+  mistakesLogged: MistakeLogEv[];
+}
+
+export const COMPETENCE_LEVEL_LABELS_DE: Record<CompetenceLevel, string> = {
+  unknown: 'Unbekannt',
+  learned: 'Gelernt',
+  applied: 'Angewendet',
+  verified: 'Überprüft',
+  mastered: 'Beherrscht',
+};
+
+export const COMPETENCE_LEVEL_COLORS: Record<CompetenceLevel, { badge: string; text: string }> = {
+  unknown: { badge: 'border-white/[0.1] bg-white/[0.04] text-[#8E95A2]', text: 'text-[#8E95A2]' },
+  learned: { badge: 'border-sky-500/25 bg-sky-500/10 text-sky-300', text: 'text-sky-300' },
+  applied: { badge: 'border-violet-500/25 bg-violet-500/10 text-violet-300', text: 'text-violet-300' },
+  verified: { badge: 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300', text: 'text-emerald-300' },
+  mastered: { badge: 'border-[#D48A6A]/35 bg-[#D48A6A]/15 text-[#F0C6B3]', text: 'text-[#F0C6B3]' },
+};

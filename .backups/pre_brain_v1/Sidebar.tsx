@@ -1,0 +1,236 @@
+import {
+  Brain,
+  Download,
+  HardDrive,
+  MessageSquare,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type { ActivePanel, ChatThread } from '../types/leonie';
+import { formatRelativeDayDe } from '../utils/storage';
+import { LeonieAvatar } from './LeonieAvatar';
+
+interface SidebarProps {
+  open: boolean;
+  onClose: () => void;
+  threads: ChatThread[];
+  activeThreadId: string;
+  onSelectThread: (id: string) => void;
+  onNewThread: () => void;
+  onDeleteThread: (id: string) => void;
+  activePanel: ActivePanel;
+  onSelectPanel: (panel: ActivePanel) => void;
+  memoryCount: number;
+  isOnline: boolean;
+  hasLocalModel: boolean;
+  canInstallPWA: boolean;
+  showIOSInstallHint: boolean;
+  onInstallPWA: () => void;
+}
+
+export function Sidebar({
+  open,
+  onClose,
+  threads,
+  activeThreadId,
+  onSelectThread,
+  onNewThread,
+  onDeleteThread,
+  activePanel,
+  onSelectPanel,
+  memoryCount,
+  isOnline,
+  hasLocalModel,
+  canInstallPWA,
+  showIOSInstallHint,
+  onInstallPWA,
+}: SidebarProps) {
+  const navItems: Array<{
+    id: ActivePanel;
+    label: string;
+    icon: typeof MessageSquare;
+    meta?: string;
+  }> = [
+    { id: 'chat', label: 'Chat', icon: MessageSquare },
+    {
+      id: 'memories',
+      label: 'Erinnerungen',
+      icon: Brain,
+      meta: memoryCount > 0 ? String(memoryCount) : undefined,
+    },
+    { id: 'voice', label: 'Stimme & Weckwort', icon: Volume2 },
+    { id: 'personality', label: 'Persönlichkeit', icon: SlidersHorizontal },
+    { id: 'offline', label: 'Offline & iOS-Plan', icon: HardDrive },
+  ];
+
+  const handlePanelClick = (panel: ActivePanel) => {
+    onSelectPanel(panel);
+    onClose();
+  };
+
+  const statusText = isOnline
+    ? 'Online'
+    : hasLocalModel
+      ? 'Lokales Modell aktiv'
+      : 'Offline · Kein Modell';
+
+  const content = (
+    <div className="flex h-full flex-col bg-[#0F1115] border-r border-white/[0.07] safe-top safe-bottom">
+      {/* Brand header */}
+      <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/[0.06]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <LeonieAvatar size="sm" />
+          <div className="min-w-0">
+            <div className="font-display text-[17px] font-semibold tracking-tight text-[#F0ECE6] leading-tight">
+              Leonie
+            </div>
+            <div className="text-[11.5px] text-[#7E8592] truncate">{statusText}</div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Menü schließen"
+          className="lg:hidden min-h-[40px] min-w-[40px] rounded-lg inline-flex items-center justify-center text-[#9A9FA9] hover:bg-white/[0.06] hover:text-[#F0ECE6] cursor-pointer"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+
+      {/* New chat button */}
+      <div className="px-3 pt-3 pb-2">
+        <button
+          type="button"
+          onClick={() => {
+            onNewThread();
+            onSelectPanel('chat');
+            onClose();
+          }}
+          className="w-full min-h-[42px] rounded-xl bg-[#191C22] hover:bg-[#22262E] border border-white/[0.08] px-3.5 flex items-center gap-2 text-[14px] font-medium text-[#F0ECE6] transition-colors whitespace-nowrap cursor-pointer"
+        >
+          <Plus className="h-4 w-4 text-[#D48A6A]" />
+          Neuer Chat
+        </button>
+      </div>
+
+      {/* Section navigation */}
+      <nav className="px-2 py-2 space-y-0.5" aria-label="Bereiche">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activePanel === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handlePanelClick(item.id)}
+              className={`w-full min-h-[42px] rounded-xl px-3 flex items-center justify-between text-[14px] transition-colors whitespace-nowrap cursor-pointer ${
+                active
+                  ? 'bg-[#D48A6A]/14 text-[#F3EAE3] font-medium'
+                  : 'text-[#9A9FA9] hover:bg-white/[0.05] hover:text-[#E8E4DE]'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${active ? 'text-[#D48A6A]' : 'text-[#777E8C]'}`}
+                />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {item.meta && (
+                <span className="text-[12px] tabular-nums text-[#7E8592]">{item.meta}</span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Saved conversations */}
+      <div className="mt-2 flex-1 min-h-0 flex flex-col border-t border-white/[0.06] pt-3">
+        <div className="px-4 pb-2 text-[12px] font-medium text-[#6C727E]">
+          Gespräche
+        </div>
+        <div className="chat-scroll flex-1 px-2 space-y-0.5 pb-2">
+          {threads.map((thread) => {
+            const isSelected = thread.id === activeThreadId && activePanel === 'chat';
+            return (
+              <div
+                key={thread.id}
+                className={`group flex items-center gap-1 rounded-xl px-2 transition-colors ${
+                  isSelected
+                    ? 'bg-white/[0.07] text-[#F0ECE6]'
+                    : 'text-[#9A9FA9] hover:bg-white/[0.04] hover:text-[#E8E4DE]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectThread(thread.id);
+                    onSelectPanel('chat');
+                    onClose();
+                  }}
+                  className="min-w-0 flex-1 py-2.5 px-1 text-left cursor-pointer"
+                >
+                  <div className="truncate text-[13.5px]">{thread.title}</div>
+                  <div className="text-[11px] text-[#6C727E] tabular-nums">
+                    {formatRelativeDayDe(thread.updatedAt)} · {thread.messages.length} Nachr.
+                  </div>
+                </button>
+                {threads.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteThread(thread.id)}
+                    aria-label={`Gespräch „${thread.title}“ löschen`}
+                    title="Löschen"
+                    className="min-h-[36px] min-w-[36px] rounded-lg inline-flex items-center justify-center text-[#6C727E] hover:text-[#F29B9B] hover:bg-[#D96B6B]/10 transition-colors cursor-pointer shrink-0 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* In-app PWA install trigger */}
+      {(canInstallPWA || showIOSInstallHint) && (
+        <div className="border-t border-white/[0.06] p-3">
+          <button
+            type="button"
+            onClick={onInstallPWA}
+            className="w-full min-h-[42px] rounded-xl bg-[#D48A6A]/14 hover:bg-[#D48A6A]/22 border border-[#D48A6A]/30 px-3 flex items-center justify-center gap-2 text-[13.5px] font-medium text-[#F0C6B3] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Download className="h-4 w-4 shrink-0" />
+            {canInstallPWA ? 'App installieren' : 'Auf iPhone installieren'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <>
+      {/* Desktop persistent left rail */}
+      <aside className="hidden lg:block w-[276px] shrink-0 h-full">
+        {content}
+      </aside>
+
+      {/* Mobile slide-over drawer */}
+      {open && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/65 backdrop-blur-[2px]"
+            onClick={onClose}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 w-[82vw] max-w-[300px] h-full shadow-2xl">
+            {content}
+          </aside>
+        </div>
+      )}
+    </>
+  );
+}

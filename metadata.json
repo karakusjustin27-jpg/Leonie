@@ -1,0 +1,6 @@
+{
+  "name": "LEONIE",
+  "description": "Schnelle, natürliche deutschsprachige KI-Assistentin mit Streaming-Antworten, Sprachmodus, lokalem Gedächtnis sowie Online- und Offline-Funktionen.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

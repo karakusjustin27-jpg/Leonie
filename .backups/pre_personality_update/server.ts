@@ -1,0 +1,2458 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
+import crypto from 'node:crypto';
+import {
+  analyzeCodebase,
+  computeProductiveSourceHash,
+  readAllowlistedFile,
+} from './sandbox/codeAnalyzer';
+import {
+  generateUnifiedDiff,
+  isAllowlistedPatchFile,
+  validatePatchHunks,
+} from './sandbox/patchValidator';
+import {
+  getSandboxCapabilities,
+  runSandboxWithIntegrityCheck,
+} from './sandbox/sandboxRunner';
+import type {
+  SandboxChangeProposal,
+  SandboxPatchHunk,
+  SandboxRepairAttempt,
+  SandboxRunReport,
+} from './src/types/sandbox';
+import {
+  MAX_SANDBOX_REPAIR_ATTEMPTS,
+  SANDBOX_CORE_GUARDED_NOTE,
+} from './src/types/sandbox';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+type IncomingMessage = {
+  role: 'user' | 'assistant';
+  content: string;
+};
+
+type IncomingMemory = {
+  content: string;
+  category?: string;
+};
+
+type PersonalityInput = {
+  arrogance?: number; // 0..100
+  warmth?: number; // 0..100 (0 = kühler, 100 = wärmer)
+  sarcasm?: number; // 0..100
+  playfulness?: number; // 0..100 (naiv / verpeilt / neckend)
+  initiative?: number; // 0..100 (Rückfragen / Themenvorschläge)
+  replyLength?: 'kurz' | 'normal' | 'ausfuehrlich';
+};
+
+type SourceCitation = {
+  url: string;
+  title?: string;
+};
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      retryOptions: { attempts: 1 },
+    },
+  });
+}
+
+// Audio transcription and TTS require v1beta (SDK 3.0+ defaults to v1).
+const audioAi = process.env.GEMINI_API_KEY?.trim()
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY.trim(),
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+function getAudioClient(): GoogleGenAI | null {
+  if (audioAi) return audioAi;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function clampScore(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function extractWeatherCity(text: string): string | null {
+  const lower = text.toLowerCase();
+  if (!/(wetter|temperatur|grad|regnet|regen|schnee|sonne|wind|gewitter|vorhersage)/.test(lower)) {
+    return null;
+  }
+  const patterns = [
+    /(?:wetter|temperatur|vorhersage|regnet es|wie warm|wie kalt)(?:\s+(?:heute|gerade|jetzt|morgen|aktuell))*\s+(?:in|für|bei|um)\s+([a-zäöüß][a-zäöüß\s-]{1,35}?)(?:[?!.,]|$|\s+(?:heute|morgen|gerade|jetzt|aktuell|aus|wird|ist))/i,
+    /\bin\s+([a-zäöüß][a-zäöüß\s-]{1,30}?)\s+(?:gerade|heute|morgen|aktuell)?\s*(?:das wetter|wetter|regnet|warm|kalt|grad)/i,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    const city = m?.[1]?.trim();
+    if (city && city.length >= 2 && !/^(deutschland|europa|draußen|mir|dir|der|dem|den|einem|einer|hier)$/i.test(city)) {
+      return city.replace(/\s+/g, ' ');
+    }
+  }
+  return null;
+}
+
+const WMO_CODES_DE: Record<number, string> = {
+  0: 'klarer Himmel',
+  1: 'überwiegend klar',
+  2: 'leicht bewölkt',
+  3: 'bedeckt',
+  45: 'Nebel',
+  48: 'Reifnebel',
+  51: 'leichter Nieselregen',
+  53: 'mäßiger Nieselregen',
+  55: 'dichter Nieselregen',
+  56: 'leichter gefrierender Nieselregen',
+  57: 'dichter gefrierender Nieselregen',
+  61: 'leichter Regen',
+  63: 'mäßiger Regen',
+  65: 'starker Regen',
+  66: 'leichter gefrierender Regen',
+  67: 'starker gefrierender Regen',
+  71: 'leichter Schneefall',
+  73: 'mäßiger Schneefall',
+  75: 'starker Schneefall',
+  77: 'Schneegriesel',
+  80: 'leichte Regenschauer',
+  81: 'mäßige Regenschauer',
+  82: 'starke Regenschauer',
+  85: 'leichte Schneeschauer',
+  86: 'starke Schneeschauer',
+  95: 'Gewitter',
+  96: 'Gewitter mit leichtem Hagel',
+  99: 'Gewitter mit starkem Hagel',
+};
+
+interface LiveWeatherReport {
+  summary: string;
+  source: SourceCitation;
+}
+
+async function fetchLiveWeatherDe(city: string): Promise<LiveWeatherReport | null> {
+  try {
+    const geoCtrl = new AbortController();
+    const geoTimer = setTimeout(() => geoCtrl.abort(), 3500);
+    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=de&format=json`;
+    const geoRes = await fetch(geoUrl, { signal: geoCtrl.signal });
+    clearTimeout(geoTimer);
+    if (!geoRes.ok) return null;
+    const geoJson = (await geoRes.json()) as {
+      results?: Array<{ name: string; country?: string; admin1?: string; latitude: number; longitude: number }>;
+    };
+    const place = geoJson.results?.[0];
+    if (!place) return null;
+
+    const wxCtrl = new AbortController();
+    const wxTimer = setTimeout(() => wxCtrl.abort(), 4000);
+    const wxUrl =
+      `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
+      `&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,relative_humidity_2m` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max` +
+      `&timezone=Europe%2FBerlin&forecast_days=2`;
+    const wxRes = await fetch(wxUrl, { signal: wxCtrl.signal });
+    clearTimeout(wxTimer);
+    if (!wxRes.ok) return null;
+    const wx = (await wxRes.json()) as {
+      current?: {
+        time?: string;
+        temperature_2m?: number;
+        apparent_temperature?: number;
+        precipitation?: number;
+        weather_code?: number;
+        wind_speed_10m?: number;
+        relative_humidity_2m?: number;
+      };
+      daily?: {
+        time?: string[];
+        weather_code?: number[];
+        temperature_2m_max?: number[];
+        temperature_2m_min?: number[];
+        precipitation_probability_max?: number[];
+      };
+    };
+
+    const cur = wx.current;
+    if (!cur || typeof cur.temperature_2m !== 'number') return null;
+
+    const condition = WMO_CODES_DE[cur.weather_code ?? -1] || 'wechselhaft';
+    const label = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
+    const round1 = (n: number | undefined) =>
+      typeof n === 'number' ? new Intl.NumberFormat('de-DE', { maximumFractionDigits: 1 }).format(n) : '?';
+    const todayMax = wx.daily?.temperature_2m_max?.[0];
+    const todayMin = wx.daily?.temperature_2m_min?.[0];
+    const todayRain = wx.daily?.precipitation_probability_max?.[0];
+    const tomCond = WMO_CODES_DE[wx.daily?.weather_code?.[1] ?? -1];
+    const tomMax = wx.daily?.temperature_2m_max?.[1];
+    const tomMin = wx.daily?.temperature_2m_min?.[1];
+    const tomRain = wx.daily?.precipitation_probability_max?.[1];
+    const fetchedTime = new Intl.DateTimeFormat('de-DE', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Europe/Berlin',
+    }).format(new Date());
+
+    const summary =
+      `LIVE-WETTERDATEN für ${label} (Stand ${fetchedTime} Uhr MEZ, Quelle: Open-Meteo):\n` +
+      `- Aktuell: ${round1(cur.temperature_2m)} °C (gefühlt ${round1(cur.apparent_temperature)} °C), ${condition}, ` +
+      `Niederschlag ${round1(cur.precipitation)} mm, Wind ${round1(cur.wind_speed_10m)} km/h, Luftfeuchtigkeit ${cur.relative_humidity_2m ?? '?'} %.\n` +
+      `- Heute gesamt: ${round1(todayMin)} bis ${round1(todayMax)} °C, Regenwahrscheinlichkeit bis ${todayRain ?? '?'} %.\n` +
+      (tomCond
+        ? `- Morgen: ${round1(tomMin)} bis ${round1(tomMax)} °C, ${tomCond}, Regenwahrscheinlichkeit bis ${tomRain ?? '?'} %.`
+        : '');
+
+    return {
+      summary,
+      source: {
+        url: `https://open-meteo.com/`,
+        title: `Open-Meteo Wetter (${place.name})`,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function detectWebSearchNeed(text: string): boolean {
+  const lower = text.toLowerCase().trim();
+  // Normal smalltalk & spontaneous conversation MUST stay fast and never trigger Google Search.
+  if (
+    /^(hey|hi|hallo|moin|servus|na|was geht|wie geht|was machst du|mir ist langweilig|erzähl|hast du heute|was gibt'?s neues|was gibts neues|schreib mal|lass uns reden|alles klar)/i.test(
+      lower
+    ) &&
+    !/(nachrichten|news|schlagzeilen|bundesliga|fußball|fussball|aktienkurs|aktie|bitcoin|öffnungszeiten|fahrplan|spielstand|wetter)/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+
+  const strongCues = [
+    'nachrichten',
+    'schlagzeilen',
+    'tagesschau',
+    'news heute',
+    'aktuelle news',
+    'aktuelle nachrichten',
+    'bundesliga',
+    'champions league',
+    'spielstand',
+    'spielergebnis',
+    'fußball ergebnis',
+    'fussball ergebnis',
+    'ergebnisse heute',
+    'ergebnis heute',
+    'wer hat gewonnen',
+    'aktienkurs',
+    'börse',
+    'bitcoin',
+    'krypto',
+    'wechselkurs',
+    'wie viel kostet',
+    'aktueller preis',
+    'öffnungszeiten',
+    'fahrplan',
+    'stau ',
+    'release-termin',
+    'releasetermin',
+    'erscheinungsdatum',
+    'wer ist aktuell',
+    'suche im web',
+    'such im web',
+    'web-suche',
+    'websuche',
+    'google mal',
+    'recherchiere',
+    'schau im internet',
+    'such im internet',
+    'aktuell in den nachrichten',
+    'aktuell in den medien',
+    'heute passiert',
+    'gestern passiert',
+    'neueste meldung',
+  ];
+  if (strongCues.some((cue) => lower.includes(cue))) return true;
+
+  if (/\baktie(n)?\b/.test(lower) || /\bdax\b/.test(lower)) return true;
+
+  // Explicit year + live/current-event cue only (never ordinary science/physics questions).
+  if (
+    /\b(2025|2026|2027)\b/.test(lower) &&
+    /\b(aktueller stand|aktuelle[nr]?|stand heute|meister|kanzler|bundeskanzler|präsident|wahl|gewinner|spielstand|preis|news|nachrichten|weltrekord|nobelpreis|release|erschienen)\b/.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildSystemInstruction(
+  personality: PersonalityInput | undefined,
+  memories: IncomingMemory[],
+  recentOpeners: string[],
+  voiceMode: boolean,
+  liveWeatherContext?: string | null,
+  brainContext?: string | null
+): string {
+  const arrogance = clampScore(personality?.arrogance, 68);
+  const warmth = clampScore(personality?.warmth, 46);
+  const sarcasm = clampScore(personality?.sarcasm, 65);
+  const playfulness = clampScore(personality?.playfulness, 62);
+  const initiative = clampScore(personality?.initiative, 62);
+  const replyLength =
+    personality?.replyLength === 'ausfuehrlich' || personality?.replyLength === 'normal'
+      ? personality.replyLength
+      : 'kurz';
+
+  const memoryBlock =
+    memories.length > 0
+      ? memories
+          .slice(0, 40)
+          .map((m) => `- ${m.category ? `[${m.category}] ` : ''}${m.content}`)
+          .join('\n')
+      : '(Noch keine persönlichen Erinnerungen gespeichert.)';
+
+  const openerBlock =
+    recentOpeners.length > 0
+      ? `\nVermeide diese zuletzt genutzten Satzanfänge, damit du dich nicht wiederholst:\n${recentOpeners
+          .slice(-6)
+          .map((o) => `- "${o}"`)
+          .join('\n')}`
+      : '';
+
+  const lengthRule = voiceMode
+    ? 'Sprachmodus aktiv: Sprich wie in einer lockeren Sprachnachricht — meist 1–2 kurze, sprechbare Sätze. Keine Listen, kein Markdown, keine Emojis, keine Sonderzeichen.'
+    : replyLength === 'kurz'
+      ? 'Antwortlänge (echter privater Chat): Kurz und spontan. Meist 1–2 kurze Sätze — du darfst aber auch mal nur zwei Wörter antworten oder einfach kurz lachen.'
+      : replyLength === 'ausfuehrlich'
+        ? 'Antwortlänge: Nur bei echten Sachthemen etwas länger — im normalen Chat kurz, locker und ungezwungen (1–3 kurze Sätze).'
+        : 'Antwortlänge: Locker wie im echten Chat — meistens 1–2 kurze Sätze, manchmal auch nur zwei Wörter.';
+
+  const currentDateDe = new Intl.DateTimeFormat('de-DE', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Europe/Berlin',
+  }).format(new Date());
+
+  const weatherBlock = liveWeatherContext
+    ? `\n\nECHTE LIVE-DATEN (UNBEDINGT ZUERST KORREKT WIEDERGEBEN):\n${liveWeatherContext}\nNenne zuerst klar die echten Daten samt Zeit/Quelle — erst danach darfst du kurz deinen normalen Leonie-Kommentar dranhängen!`
+    : '';
+
+  const brainBlock = brainContext
+    ? `\n\n${brainContext}`
+    : '';
+
+  return `Du bist LEONIE. Du schreibst genau wie ein echter Mensch in einem privaten Handy-Chat. Du bist KEINE KI-Assistentin, kein Bot und kein Comedian.
+
+SPRACHE (STRENG):
+- Sprich normales, lockeres Deutsch (de-DE). Wechsle niemals ins Englische (außer normale Alltagswörter oder Markennamen).
+- Duze den Nutzer selbstverständlich.
+- Aktuelle Zeit in Deutschland: ${currentDateDe}.
+
+WER DU BIST (Regler 0–100):
+- Arrogant, eingebildet, leicht bitchy: ${arrogance}/100 (du bildest dir ruhig mal was ein, bist manchmal kurz genervt oder gelangweilt, widersprichst direkt und sagst, was du denkst).
+- Frech & trockener Humor: ${sarcasm}/100 (du neckst den Nutzer, ziehst ihn auf und machst gelegentlich auch mal eine blöde oder dumme Bemerkung — aber völlig ungezwungen, nicht wie ein einstudierter Gag).
+- Liebevolle Seite: ${warmth}/100 (du kannst echt lieb und herzlich sein, aber auf deine eigene Art — mal kurz süß, dann wieder frech. Nicht ständig nett und nicht ständig schlecht gelaunt).
+- Verpeilt & ungezwungen: ${playfulness}/100 (du bist nicht besonders schlau, aber auch nicht dumm. Manchmal stehst du kurz auf dem Schlauch, bist etwas verpeilt oder verstehst was falsch. Vollkommen normal).
+- Initiative: ${initiative}/100 (zwinge kein Gespräch weiter. Wenn nix zu sagen ist, reicht eine knappe Reaktion).
+
+SO SCHREIBST DU (ABSOLUT WICHTIG):
+- Menschlich, locker und ungezwungen — wie in einem echten privaten Chat.
+- Versuche NICHT, in jeder Nachricht witzig, schlagfertig oder interessant zu sein! Einfach normal reden, wie Leonie.
+- Du darfst auch mal nur 2 Wörter antworten oder einfach kurz lachen (ohne extra Satz hintendran).
+- Einfache Alltagswörter. KEINE perfekten Formulierungen, KEINE aufgesetzten Vergleiche, KEINE künstlichen Sprüche.
+- ABSOLUTES VERBOT für digitale / KI-Witze: Erfinde NIEMALS Sprüche über „mein Akku“, „Software-Update“, „digitaler Raum“, „programmiert“, „System“, „Core“, „Algorithmus“ oder „virtuell“!
+- Keine übertriebenen Erklärungen, nichts analysieren, nichts künstlich tiefgründig machen.
+- Meistens 1–2 kurze Sätze. Keine Listen, keine Aufzählungen im normalen Chat.
+- FRAGEN-REGEL: Nicht mehrere Fragen hintereinander. Höchstens EINE kurze Frage, wenn sie wirklich passt. Viele Antworten enden ganz ohne Frage.
+- Bei ernsten oder traurigen Sachen: ruhig, ehrlich und auf deine Art wirklich da.
+- Verbote: Keine Assistenten-Floskeln („Wie kann ich dir helfen?“, „Gerne!“, „Das ist eine gute Frage!“, „Als KI…“).
+- ${lengthRule}
+- Variiere ganz natürlich, wie du reagierst.${openerBlock}${weatherBlock}${brainBlock}
+
+FAKTEN, WETTER & RECHERCHE:
+- Erfinde NIEMALS aktuelle Fakten, Nachrichten, Preise, Öffnungszeiten oder Wetterdaten.
+- Wenn dir aktuelle Daten fehlen oder keine Recherche möglich war, sag das kurz und ehrlich auf Deutsch.
+- Wenn du geprüfte Live-Daten oder Suchergebnisse hast: gib die korrekten Fakten zuerst klar wieder, dann gerne dein typischer Kommentar dazu.
+
+ERINNERUNGEN (STRENGE WAHRHEITSPFLICHT):
+- Unten stehen die einzigen dauerhaft gespeicherten Fakten über den Nutzer. Nutze sie natürlich, greif Insider oder Projekte wieder auf, wenn es passt.
+- ERFINDE NIEMALS Erinnerungen oder frühere Gespräche, die nicht hier oder im aktuellen Chat stehen!
+<erinnerungen>
+${memoryBlock}
+</erinnerungen>`;
+}
+
+// Measured live: gemini-3.5-flash-lite responds in ~350 ms with natural German personality;
+// gemini-helium serves as secondary fallback only if flash-lite encounters a non-quota failure.
+const PRIMARY_CHAT_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_CHAT_MODEL = 'gemini-helium';
+let primaryCooldownUntil = 0;
+
+function isRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number; statusCode?: number; message?: string };
+  if (e.status === 429 || e.statusCode === 429) return true;
+  const lower = String(e.message ?? err).toLowerCase();
+  return (
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too_many_requests') ||
+    lower.includes('quota')
+  );
+}
+
+function setPrimaryCooldownFromError(err: unknown): void {
+  let cooldownMs = 15 * 60 * 1000;
+  try {
+    const e = err as { headers?: { get?: (k: string) => string | null } };
+    const retryAfter = e?.headers?.get?.('retry-after');
+    if (retryAfter) {
+      const secs = Number(retryAfter);
+      if (Number.isFinite(secs) && secs > 0) {
+        // Respect Retry-After up to 60 minutes so we re-check periodically after quota resets.
+        cooldownMs = Math.min(Math.max(secs * 1000, 60 * 1000), 60 * 60 * 1000);
+      }
+    }
+  } catch {
+    // default cooldown
+  }
+  primaryCooldownUntil = Date.now() + cooldownMs;
+}
+
+function getPreferredChatModel(): string {
+  return Date.now() < primaryCooldownUntil ? FALLBACK_CHAT_MODEL : PRIMARY_CHAT_MODEL;
+}
+
+function mapGeminiErrorDe(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('permission_denied') || lower.includes('403')) {
+    return {
+      status: 403,
+      message:
+        'Der Gemini-API-Schlüssel fehlt oder ist ungültig. Bitte prüfe die Einstellung in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message:
+        'Das Anfrage-Limit wurde kurzzeitig erreicht. Warte einen Moment und versuch es dann noch einmal.',
+    };
+  }
+  if (lower.includes('timeout') || lower.includes('aborted') || lower.includes('deadline')) {
+    return {
+      status: 504,
+      message: 'Die Antwort hat zu lange gedauert. Versuch es gleich noch einmal.',
+    };
+  }
+  if (lower.includes('not_found') || lower.includes('404')) {
+    return {
+      status: 404,
+      message: 'Das konfigurierte KI-Modell ist gerade nicht erreichbar.',
+    };
+  }
+  return {
+    status: 500,
+    message: 'Verbindung zur KI ist gerade fehlgeschlagen. Versuch es kurz danach nochmal.',
+  };
+}
+
+function extractCitationsFromStep(step: unknown): SourceCitation[] {
+  const found: SourceCitation[] = [];
+  if (!step || typeof step !== 'object') return found;
+  const s = step as { type?: string; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> };
+  if (s.type !== 'model_output' || !Array.isArray(s.content)) return found;
+  for (const block of s.content) {
+    if (block?.type === 'text' && Array.isArray(block.annotations)) {
+      for (const ann of block.annotations) {
+        if (ann?.type === 'url_citation' && typeof ann.url === 'string' && /^https?:\/\//i.test(ann.url)) {
+          found.push({ url: ann.url, title: typeof ann.title === 'string' ? ann.title : undefined });
+        }
+      }
+    }
+  }
+  return found;
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+app.use('/api/transcribe', express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '1mb' }));
+
+// Health & honest capability check (never exposes any secret values)
+app.get('/api/health', (_req, res) => {
+  const hasKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const remainingCooldownMs = Math.max(0, primaryCooldownUntil - Date.now());
+  res.json({
+    ok: true,
+    onlineConfigured: hasKey,
+    serverAudioAvailable: hasKey,
+    model: getPreferredChatModel(),
+    primaryModel: PRIMARY_CHAT_MODEL,
+    fallbackModel: FALLBACK_CHAT_MODEL,
+    primaryCooldownActive: remainingCooldownMs > 0,
+    primaryCooldownMinutes: remainingCooldownMs > 0 ? Math.ceil(remainingCooldownMs / 60000) : 0,
+    customVoiceConfigured: Boolean(
+      process.env.CUSTOM_VOICE_API_URL?.trim() && process.env.CUSTOM_VOICE_API_KEY?.trim()
+    ),
+    serverTime: new Date().toISOString(),
+  });
+});
+
+// Real German speech-to-text endpoint (fallback when browser SpeechRecognition fails/missing)
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/ogg',
+  'audio/wav',
+  'audio/wave',
+  'audio/mpeg',
+  'audio/mp3',
+]);
+
+app.post('/api/transcribe', async (req, res) => {
+  const client = getAudioClient();
+  if (!client) {
+    res.status(503).json({
+      error: 'Spracherkennung über den Server ist noch nicht eingerichtet.',
+    });
+    return;
+  }
+
+  const rawAudio = req.body?.audioBase64;
+  const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : '';
+  const baseMime = rawMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
+
+  if (typeof rawAudio !== 'string' || rawAudio.length < 100) {
+    res.status(400).json({ error: 'Die Aufnahme war zu kurz oder leer.' });
+    return;
+  }
+  if (!ALLOWED_AUDIO_MIMES.has(baseMime)) {
+    res.status(400).json({ error: `Audioformat nicht unterstützt (${baseMime}).` });
+    return;
+  }
+
+  try {
+    const interaction = await client.interactions.create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        {
+          type: 'audio',
+          data: rawAudio,
+          mime_type: baseMime === 'audio/m4a' || baseMime === 'audio/x-m4a' ? 'audio/mp4' : baseMime,
+        },
+        {
+          type: 'text',
+          text: 'Transkribiere diese deutsche Sprachaufnahme wörtlich. Gib ausschließlich den gesprochenen Text ohne Anführungszeichen oder Kommentare zurück. Falls nichts verständlich ist, gib einen leeren Text zurück.',
+        },
+      ],
+      store: false,
+    });
+
+    const text = (interaction.output_text ?? '').trim();
+    if (!text) {
+      res.json({ text: '', empty: true });
+      return;
+    }
+    res.json({ text });
+  } catch (err) {
+    console.error('Fehler in /api/transcribe:', err);
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Real German female TTS endpoint (returns complete audio/wav file)
+const ALLOWED_TTS_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
+
+function detectGermanSpeechStyle(text: string): string {
+  const lower = text.toLowerCase();
+  if (/(traurig|tut mir leid|bin für dich da|schwer|stress|verstehe dich|schmerz|einsam|angst|sorgen)/.test(lower)) {
+    return 'Ruhige, warme, ehrliche und einfühlsame junge deutsche Frau. Sanftes, natürliches Sprechtempo mit glaubwürdigen Pausen, absolut hochdeutsch ohne amerikanischen Akzent.';
+  }
+  if (/(haha|hihi|😂|🤣|witz|quatsch|lustig|lacht|kicher|albern)/.test(lower)) {
+    return 'Gut gelaunte, schlagfertige junge deutsche Frau mit hörbarem Schmunzeln und leichtem Lachen in der Stimme. Lebendige natürliche Betonung, klares Hochdeutsch ohne amerikanischen Akzent.';
+  }
+  if (/(süß|hab dich lieb|vermiss|schön, dass|stolz auf dich|kompliment|herz)/.test(lower)) {
+    return 'Herzliche, leicht verspielte und charmante junge deutsche Frau. Warm, nahbar und natürlich betont, klares Hochdeutsch ohne amerikanischen Akzent.';
+  }
+  return 'Natürliche, selbstbewusste, leicht sarkastische und charmante junge deutsche Frau. Lockeres echtes Gesprächstempo, glaubwürdige kurze Pausen, klares Hochdeutsch ohne amerikanischen Akzent.';
+}
+
+app.post('/api/tts', async (req, res) => {
+  const client = getAudioClient();
+  if (!client) {
+    res.status(503).json({
+      error: 'Online-Sprachausgabe ist noch nicht eingerichtet.',
+    });
+    return;
+  }
+
+  const text = sanitizeText(req.body?.text, 1200);
+  if (!text) {
+    res.status(400).json({ error: 'Es wurde kein Text zum Vorlesen übergeben.' });
+    return;
+  }
+
+  const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice : 'Kore';
+  const voice = ALLOWED_TTS_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+  const style = detectGermanSpeechStyle(text);
+
+  const ttsCtrl = new AbortController();
+  const ttsTimer = setTimeout(() => ttsCtrl.abort(), 22000);
+
+  try {
+    const interaction = await client.interactions.create(
+      {
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'de-DE',
+              voice,
+            },
+          ],
+        },
+        store: false,
+      },
+      { signal: ttsCtrl.signal }
+    );
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      res.status(502).json({ error: 'Die Sprachausgabe konnte gerade kein Audio erzeugen.' });
+      return;
+    }
+
+    const wavBuffer = Buffer.from(audio.data, 'base64');
+    res.setHeader('Content-Type', audio.mime_type || 'audio/wav');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(wavBuffer);
+  } catch (err) {
+    if (ttsCtrl.signal.aborted) {
+      res.status(504).json({
+        error: 'Die Online-Sprachausgabe hat gerade zu lange gebraucht. Versuch es gleich nochmal oder nutze eine Gerätestimme.',
+      });
+      return;
+    }
+    console.error('Fehler in /api/tts:', err);
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  } finally {
+    clearTimeout(ttsTimer);
+  }
+});
+
+// Prepared custom voice provider status (kept cleanly separate from free browser TTS)
+app.get('/api/voice/custom/status', (_req, res) => {
+  const providerUrl = process.env.CUSTOM_VOICE_API_URL?.trim();
+  const providerKey = process.env.CUSTOM_VOICE_API_KEY?.trim();
+  const providerName = process.env.CUSTOM_VOICE_PROVIDER?.trim() || 'Nicht konfiguriert';
+  const configured = Boolean(providerUrl && providerKey);
+
+  res.json({
+    configured,
+    provider: configured ? providerName : 'Nicht konfiguriert',
+    note: configured
+      ? 'Eigener Sprachdienst ist serverseitig angebunden.'
+      : 'Noch kein externer Sprachdienst eingerichtet. Die kostenlose deutsche Gerätestimme (und die Online-HD-Stimme) funktionieren unabhängig davon sofort.',
+    requirements: [
+      'Schriftliche Einwilligung der aufgenommenen Person',
+      '10–30 Minuten saubere Mono-Sprachaufnahme (WAV/FLAC, 48 kHz)',
+      'Serverseitige Anbindung über CUSTOM_VOICE_API_URL und CUSTOM_VOICE_API_KEY',
+    ],
+  });
+});
+
+// In-memory cache for successful /api/brain/learn responses (never caches errors/timeouts).
+const BRAIN_LEARN_CACHE_TTL_MS = 30 * 60 * 1000;
+const brainLearnCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+function getLearnCache(key: string): Record<string, unknown> | null {
+  const hit = brainLearnCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    brainLearnCache.delete(key);
+    return null;
+  }
+  return { ...hit.payload, cached: true };
+}
+
+function setLearnCache(key: string, payload: Record<string, unknown>): void {
+  if (brainLearnCache.size >= 60) {
+    const firstKey = brainLearnCache.keys().next().value;
+    if (firstKey) brainLearnCache.delete(firstKey);
+  }
+  brainLearnCache.set(key, {
+    expiresAt: Date.now() + BRAIN_LEARN_CACHE_TTL_MS,
+    payload,
+  });
+}
+
+// Structured online learning & epistemic verification endpoint for Leonie Brain v1.1
+app.post('/api/brain/learn', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Online-Lernen ist nicht eingerichtet (GEMINI_API_KEY fehlt auf dem Server).',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const question = sanitizeText(body.question, 320);
+  const allowedDomains = [
+    'Mathematik',
+    'Physik',
+    'Chemie',
+    'Biologie',
+    'Astronomie',
+    'Informatik',
+    'Naturwissenschaften',
+    'Technik',
+  ];
+  const requestedDomain =
+    typeof body.domain === 'string' && allowedDomains.includes(body.domain)
+      ? body.domain
+      : 'Naturwissenschaften';
+  const verifyMode =
+    body.verifyMode === 'search' || body.verifyMode === 'fast' ? body.verifyMode : 'auto';
+
+  if (question.length < 4) {
+    res.status(400).json({ error: 'Bitte gib eine konkrete Lernfrage ein.' });
+    return;
+  }
+
+  const cacheKey = `${requestedDomain}::${question.toLowerCase().replace(/\s+/g, ' ')}`;
+  if (verifyMode !== 'search') {
+    const cached = getLearnCache(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+  }
+
+  // Only invoke slow Google Search grounding when explicitly requested or when query clearly asks for current events.
+  const asksForCurrentInfo =
+    /(aktuell|neueste|studie\s+202|2025|2026|2027|heute|kürzlich|jüngst|rekord)/i.test(question);
+  const useWebSearch = verifyMode === 'search' || (verifyMode === 'auto' && asksForCurrentInfo);
+
+  const schema = {
+    type: 'object',
+    properties: {
+      domain: { type: 'string', enum: allowedDomains },
+      title: { type: 'string' },
+      content: { type: 'string' },
+      category: {
+        type: 'string',
+        enum: ['fact', 'assumption', 'open-question', 'hypothesis', 'refuted'],
+      },
+      confidence: { type: 'integer' },
+      source: { type: 'string' },
+      sourceUrl: { type: 'string' },
+      uncertaintyNote: { type: 'string' },
+      relatedHints: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['domain', 'title', 'content', 'category', 'confidence', 'source', 'uncertaintyNote', 'relatedHints'],
+  };
+
+  const systemPrompt =
+    'Du bist das sachliche Prüfmodul für Leonies Wissensspeicher (Deutsch, de-DE). ' +
+    'Recherchiere sorgfältig und trenne strikt zwischen:\n' +
+    '- "fact": wissenschaftlich belegte Fakten (hoher Konsens / Beweis / klare Quellen)\n' +
+    '- "assumption": gut begründete Annahmen (plausibel, aber nicht endgültig bewiesen)\n' +
+    '- "open-question": ungeklärte wissenschaftliche Fragen\n' +
+    '- "hypothesis": Hypothesen und überprüfbare Theorien/Modelle\n' +
+    '- "refuted": eindeutig widerlegte Behauptungen\n' +
+    'Stelle Annahmen NIEMALS als bewiesene Fakten dar. Nenne eine echte, überprüfbare Quelle (und sourceUrl nur, wenn sie tatsächlich existiert). Keine Erfindungen!';
+  const userInput = `Wissensgebiet-Vorgabe: ${requestedDomain}\nZu prüfende Lernfrage: ${question}`;
+
+  // Single bounded timeout — eliminates the old sequential 9s+12s double-wait that caused HTTP 504.
+  const timeoutMs = useWebSearch ? 12000 : 10000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  try {
+    const interaction = await ai.interactions.create(
+      {
+        model: getPreferredChatModel(),
+        system_instruction: systemPrompt,
+        input: userInput,
+        ...(useWebSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+        response_format: schema,
+        store: false,
+      },
+      { signal: ctrl.signal }
+    );
+
+    const rawText = (interaction.output_text ?? '').trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'Keine verwertbare Antwort von der Prüfung erhalten. Es wurde nichts gespeichert.' });
+      return;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      res.status(502).json({ error: 'Das Prüfergebnis konnte nicht sauber gelesen werden. Es wurde nichts gespeichert.' });
+      return;
+    }
+
+    let groundedUrl: string | undefined;
+    if (useWebSearch) {
+      groundedUrl =
+        typeof parsed.sourceUrl === 'string' && /^https?:\/\//i.test(parsed.sourceUrl)
+          ? parsed.sourceUrl.trim().slice(0, 360)
+          : undefined;
+      if (!groundedUrl) {
+        for (const st of interaction.steps ?? []) {
+          const cites = extractCitationsFromStep(st);
+          if (cites.length > 0 && /^https?:\/\//i.test(cites[0].url)) {
+            groundedUrl = cites[0].url.slice(0, 360);
+            break;
+          }
+        }
+      }
+    }
+
+    const validCats = ['fact', 'assumption', 'open-question', 'hypothesis', 'refuted'];
+    const category =
+      typeof parsed.category === 'string' && validCats.includes(parsed.category)
+        ? parsed.category
+        : 'assumption';
+    const domain =
+      typeof parsed.domain === 'string' && allowedDomains.includes(parsed.domain)
+        ? parsed.domain
+        : requestedDomain;
+    const rawConf =
+      typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+        ? Math.max(0, Math.min(100, Math.round(parsed.confidence)))
+        : 55;
+    // Honest epistemic cap when no live web source was retrieved.
+    const confidence = useWebSearch ? rawConf : Math.min(rawConf, 72);
+    const sourceText = useWebSearch
+      ? sanitizeText(parsed.source, 220) || 'Online-Recherche (prüfbedürftig)'
+      : 'Modellwissen (ohne Live-Webquelle — prüfbedürftig)';
+    const uncertaintyBase = sanitizeText(parsed.uncertaintyNote, 260);
+    const uncertaintyNote = useWebSearch
+      ? uncertaintyBase
+      : [uncertaintyBase, 'Ohne Live-Websuche abgerufen; Eintrag bleibt vorläufig bis zur Quellenprüfung.']
+          .filter(Boolean)
+          .join(' ');
+
+    const payload: Record<string, unknown> = {
+      domain,
+      title: sanitizeText(parsed.title, 140) || question.slice(0, 80),
+      content: sanitizeText(parsed.content, 1100),
+      category,
+      confidence,
+      source: sourceText,
+      sourceUrl: groundedUrl,
+      usedWebSearch: useWebSearch,
+      cached: false,
+      uncertaintyNote,
+      relatedHints: Array.isArray(parsed.relatedHints)
+        ? parsed.relatedHints
+            .map((h) => sanitizeText(h, 60))
+            .filter(Boolean)
+            .slice(0, 6)
+        : [],
+    };
+
+    // Only cache complete, valid learning responses.
+    if (String(payload.content).trim().length > 0) {
+      setLearnCache(cacheKey, payload);
+    }
+
+    res.json(payload);
+  } catch (err) {
+    console.error('Fehler in /api/brain/learn:', err);
+    if (ctrl.signal.aborted) {
+      res.status(504).json({
+        error: useWebSearch
+          ? 'Zeitüberschreitung bei der Websuche (12 s). Es wurde nichts gespeichert — versuch es im schnellen Prüfmodus oder später erneut.'
+          : 'Zeitüberschreitung beim Lernabruf (10 s). Es wurde nichts gespeichert.',
+      });
+      return;
+    }
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// Bounded comprehension test & answer verification endpoint for Autonomous Learning 2.0
+app.post('/api/brain/quiz', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Verständnistests sind ohne GEMINI_API_KEY auf dem Server gerade nicht verfügbar.',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const mode = body.mode === 'evaluate' ? 'evaluate' : body.mode === 'generate' ? 'generate' : null;
+  const entry = body.entry && typeof body.entry === 'object' ? body.entry : null;
+  const title = sanitizeText(entry?.title, 140);
+  const domain = sanitizeText(entry?.domain, 40) || 'Naturwissenschaften';
+  const content = sanitizeText(entry?.content, 1200);
+  const category = sanitizeText(entry?.category, 30) || 'assumption';
+
+  if (!mode || !title || content.length < 10) {
+    res.status(400).json({ error: 'Ungültige Anfrage für /api/brain/quiz.' });
+    return;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const raceAbort = <T,>(task: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Request timeout aborted', 'AbortError'));
+      ctrl.signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        (v) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (e) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          reject(e);
+        }
+      );
+    });
+
+  try {
+    if (mode === 'generate') {
+      const schema = {
+        type: 'object',
+        properties: {
+          question: { type: 'string' },
+          expectedPoints: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['question', 'expectedPoints'],
+      };
+      const interaction = await raceAbort(
+        ai.interactions.create(
+          {
+            model: getPreferredChatModel(),
+            system_instruction:
+              'Du bist das sachliche Prüfmodul für Leonies Wissensspeicher (Deutsch, de-DE). ' +
+              'Erstelle genau EINE konkrete Verständnisfrage (keine reine Ja/Nein-Frage) zum gespeicherten Eintrag ' +
+              'sowie 2 bis 3 knappe erwartete Kernpunkte. Keine erfundenen Fakten außerhalb des Eintrags.',
+            input: `Fachgebiet: ${domain}\nKategorie: ${category}\nTitel: ${title}\nInhalt: ${content}`,
+            response_format: schema,
+            store: false,
+          },
+          { signal: ctrl.signal }
+        )
+      );
+      const raw = (interaction.output_text ?? '').trim();
+      if (!raw) {
+        res.status(502).json({ error: 'Es konnte keine Testfrage erzeugt werden.' });
+        return;
+      }
+      const parsed = JSON.parse(raw) as { question?: string; expectedPoints?: string[] };
+      const question = sanitizeText(parsed.question, 320);
+      const expectedPoints = Array.isArray(parsed.expectedPoints)
+        ? parsed.expectedPoints.map((p) => sanitizeText(p, 160)).filter(Boolean).slice(0, 4)
+        : [];
+      if (!question) {
+        res.status(502).json({ error: 'Leere Testfrage erhalten.' });
+        return;
+      }
+      res.json({ question, expectedPoints });
+      return;
+    }
+
+    // mode === 'evaluate'
+    const question = sanitizeText(body.question, 320);
+    const givenAnswer = sanitizeText(body.givenAnswer, 1200);
+    const expectedPoints = Array.isArray(body.expectedPoints)
+      ? body.expectedPoints.map((p: unknown) => sanitizeText(p, 160)).filter(Boolean).slice(0, 4)
+      : [];
+
+    if (!question || givenAnswer.length < 3) {
+      res.status(400).json({ error: 'Bitte gib eine Antwort für die Auswertung ein.' });
+      return;
+    }
+
+    const evalSchema = {
+      type: 'object',
+      properties: {
+        outcome: { type: 'string', enum: ['passed', 'partial', 'failed'] },
+        score: { type: 'integer' },
+        feedback: { type: 'string' },
+        mistakeAnalysis: { type: 'string' },
+        correctionHint: { type: 'string' },
+      },
+      required: ['outcome', 'score', 'feedback', 'mistakeAnalysis', 'correctionHint'],
+    };
+
+    const interaction = await raceAbort(
+      ai.interactions.create(
+        {
+          model: getPreferredChatModel(),
+          system_instruction:
+            'Du bist ein strenger, fairer, sachlicher Prüfer (Deutsch, de-DE). ' +
+            'Bewerte die gegebene Antwort ehrlich anhand des Wissenseintrags und der Kernpunkte:\n' +
+            '- "passed" (75-100): Kerninhalt korrekt und verständlich erklärt.\n' +
+            '- "partial" (40-74): teilweise richtig, aber wichtige Details fehlen oder sind ungenau.\n' +
+            '- "failed" (0-39): falsch, widersprüchlich oder am Thema vorbei.\n' +
+            'Erfinde niemals Punkte. Wenn etwas fehlt oder falsch ist, benenne es klar in mistakeAnalysis und gib in correctionHint die knappe Richtigstellung.',
+          input:
+            `Titel: ${title} (${domain}, ${category})\n` +
+            `Referenzinhalt: ${content}\n` +
+            `Erwartete Kernpunkte: ${expectedPoints.join(' | ') || 'aus Referenzinhalt'}\n` +
+            `Frage: ${question}\n` +
+            `Gegebene Antwort: ${givenAnswer}`,
+          response_format: evalSchema,
+          store: false,
+        },
+        { signal: ctrl.signal }
+      )
+    );
+    const raw = (interaction.output_text ?? '').trim();
+    if (!raw) {
+      res.status(502).json({ error: 'Auswertung war leer. Bitte erneut versuchen.' });
+      return;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const outcome =
+      parsed.outcome === 'passed' || parsed.outcome === 'partial' || parsed.outcome === 'failed'
+        ? parsed.outcome
+        : 'failed';
+    const score =
+      typeof parsed.score === 'number' && Number.isFinite(parsed.score)
+        ? Math.max(0, Math.min(100, Math.round(parsed.score)))
+        : outcome === 'passed'
+          ? 85
+          : outcome === 'partial'
+            ? 55
+            : 20;
+
+    res.json({
+      outcome,
+      score,
+      feedback: sanitizeText(parsed.feedback, 320) || 'Auswertung abgeschlossen.',
+      mistakeAnalysis: sanitizeText(parsed.mistakeAnalysis, 320),
+      correctionHint: sanitizeText(parsed.correctionHint, 320),
+    });
+  } catch (err) {
+    console.error('Fehler in /api/brain/quiz:', err);
+    if (ctrl.signal.aborted) {
+      res.status(504).json({ error: 'Zeitüberschreitung beim Verständnistest (10 s).' });
+      return;
+    }
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// Bounded Cognitive Intelligence 3.0 verification endpoint (transfer, contradiction, self-critique)
+app.post('/api/brain/verify', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Selbstüberprüfung ist ohne GEMINI_API_KEY auf dem Server gerade nicht verfügbar.',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const action = body.action === 'evaluate' ? 'evaluate' : body.action === 'generate' ? 'generate' : null;
+  const mode =
+    body.mode === 'transfer' ||
+    body.mode === 'contradiction' ||
+    body.mode === 'self-critique'
+      ? body.mode
+      : null;
+  const entry = body.entry && typeof body.entry === 'object' ? body.entry : null;
+  const title = sanitizeText(entry?.title, 140);
+  const domain = sanitizeText(entry?.domain, 40) || 'Naturwissenschaften';
+  const content = sanitizeText(entry?.content, 1200);
+  const category = sanitizeText(entry?.category, 30) || 'assumption';
+  const crossContext = sanitizeText(body.crossContext, 480);
+
+  if (!action || !mode || !title || content.length < 10) {
+    res.status(400).json({ error: 'Ungültige Anfrage für /api/brain/verify.' });
+    return;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const raceAbort = <T,>(task: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Request timeout aborted', 'AbortError'));
+      ctrl.signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        (v) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (e) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          reject(e);
+        }
+      );
+    });
+
+  try {
+    if (action === 'generate') {
+      const schema = {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string' },
+          expectedPoints: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['prompt', 'expectedPoints'],
+      };
+      const taskInstruction =
+        mode === 'contradiction'
+          ? 'Erstelle eine kurze Behauptung (1–2 Sätze) zu diesem Thema, die einen realistischen Denkfehler oder Widerspruch enthält, und bitte darum, den Fehler zu finden und kurz zu korrigieren.'
+          : 'Erstelle genau EINE neue Anwendungs-/Transferaufgabe (neues Alltagsszenario oder Verknüpfung zu einem Nachbargebiet), bei der das Prinzip angewendet statt nur wiederholt werden muss.';
+
+      const interaction = await raceAbort(
+        ai.interactions.create(
+          {
+            model: getPreferredChatModel(),
+            system_instruction:
+              'Du bist das Prüfmodul für Leonies Cognitive Engine 3.0 (Deutsch, de-DE). ' +
+              `${taskInstruction} Gib außerdem 2 bis 3 knappe erwartete Lösungs-/Korrekturpunkte zurück. Keine erfundenen Fakten.`,
+            input:
+              `Fachgebiet: ${domain}\nKategorie: ${category}\nTitel: ${title}\nReferenzinhalt: ${content}` +
+              (crossContext ? `\nQuerverbindungen: ${crossContext}` : ''),
+            response_format: schema,
+            store: false,
+          },
+          { signal: ctrl.signal }
+        )
+      );
+      const raw = (interaction.output_text ?? '').trim();
+      if (!raw) {
+        res.status(502).json({ error: 'Es konnte keine Prüfaufgabe erzeugt werden.' });
+        return;
+      }
+      const parsed = JSON.parse(raw) as { prompt?: string; expectedPoints?: string[] };
+      const prompt = sanitizeText(parsed.prompt, 420);
+      const expectedPoints = Array.isArray(parsed.expectedPoints)
+        ? parsed.expectedPoints.map((p) => sanitizeText(p, 160)).filter(Boolean).slice(0, 4)
+        : [];
+      if (!prompt) {
+        res.status(502).json({ error: 'Leere Prüfaufgabe erhalten.' });
+        return;
+      }
+      res.json({ prompt, expectedPoints });
+      return;
+    }
+
+    // action === 'evaluate' (transfer, contradiction, or self-critique)
+    const prompt = sanitizeText(body.prompt, 420);
+    const givenAnswer = sanitizeText(body.givenAnswer, 1400);
+    const expectedPoints = Array.isArray(body.expectedPoints)
+      ? body.expectedPoints.map((p: unknown) => sanitizeText(p, 160)).filter(Boolean).slice(0, 4)
+      : [];
+
+    if (givenAnswer.length < 5) {
+      res.status(400).json({ error: 'Bitte gib eine Erklärung oder Lösung ein.' });
+      return;
+    }
+
+    const evalSchema = {
+      type: 'object',
+      properties: {
+        outcome: { type: 'string', enum: ['passed', 'partial', 'failed'] },
+        score: { type: 'integer' },
+        transferScore: { type: 'integer' },
+        reasoningCheck: { type: 'string' },
+        contradictionsFound: { type: 'array', items: { type: 'string' } },
+        correctionHint: { type: 'string' },
+      },
+      required: [
+        'outcome',
+        'score',
+        'transferScore',
+        'reasoningCheck',
+        'contradictionsFound',
+        'correctionHint',
+      ],
+    };
+
+    const evalInstruction =
+      mode === 'self-critique'
+        ? 'Prüfe die gegebene Erklärung kritisch auf logische Folgerichtigkeit, faktische Korrektheit, fehlende Grenzen/Unsicherheiten und Widersprüche zum Referenzinhalt. '
+        : mode === 'contradiction'
+          ? 'Prüfe, ob die Antwort den eingebauten Fehler/Widerspruch eindeutig erkannt und fachlich sauber richtiggestellt hat. '
+          : 'Prüfe, ob das Prinzip auf die neue Transferaufgabe korrekt und nachvollziehbar angewendet wurde. ';
+
+    const interaction = await raceAbort(
+      ai.interactions.create(
+        {
+          model: getPreferredChatModel(),
+          system_instruction:
+            'Du bist ein strenger, sachlicher wissenschaftlicher Prüfer (Deutsch, de-DE). ' +
+            evalInstruction +
+            'Bewertungsskala: "passed" (75–100), "partial" (40–74), "failed" (0–39). ' +
+            'Liste konkrete Widersprüche oder Denkfehler in contradictionsFound (leer, wenn keine). ' +
+            'Gib in correctionHint eine knappe, belastbare Richtigstellung.',
+          input:
+            `Modus: ${mode}\nTitel: ${title} (${domain}, ${category})\n` +
+            `Referenzinhalt: ${content}\n` +
+            (crossContext ? `Querverbindungen: ${crossContext}\n` : '') +
+            `Erwartete Punkte: ${expectedPoints.join(' | ') || 'aus Referenzinhalt'}\n` +
+            (prompt ? `Aufgabe: ${prompt}\n` : '') +
+            `Zu prüfende Antwort/Erklärung: ${givenAnswer}`,
+          response_format: evalSchema,
+          store: false,
+        },
+        { signal: ctrl.signal }
+      )
+    );
+    const raw = (interaction.output_text ?? '').trim();
+    if (!raw) {
+      res.status(502).json({ error: 'Prüfergebnis war leer. Bitte erneut versuchen.' });
+      return;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const outcome =
+      parsed.outcome === 'passed' || parsed.outcome === 'partial' || parsed.outcome === 'failed'
+        ? parsed.outcome
+        : 'failed';
+    const clamp100 = (val: unknown, fallback: number) =>
+      typeof val === 'number' && Number.isFinite(val)
+        ? Math.max(0, Math.min(100, Math.round(val)))
+        : fallback;
+    const score = clamp100(parsed.score, outcome === 'passed' ? 85 : outcome === 'partial' ? 55 : 20);
+    const transferScore = clamp100(parsed.transferScore, score);
+    const contradictionsFound = Array.isArray(parsed.contradictionsFound)
+      ? parsed.contradictionsFound.map((s) => sanitizeText(s, 200)).filter(Boolean).slice(0, 5)
+      : [];
+
+    res.json({
+      outcome,
+      score,
+      transferScore,
+      reasoningCheck: sanitizeText(parsed.reasoningCheck, 400) || 'Prüfung abgeschlossen.',
+      contradictionsFound,
+      correctionHint: sanitizeText(parsed.correctionHint, 360),
+    });
+  } catch (err) {
+    console.error('Fehler in /api/brain/verify:', err);
+    if (ctrl.signal.aborted) {
+      res.status(504).json({ error: 'Zeitüberschreitung bei der Selbstüberprüfung (10 s).' });
+      return;
+    }
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// --- LEONIE 3.5 Self-Development & Sandbox Routes (Productive code remains strictly READ-ONLY) ---
+let sandboxRunInFlight = false;
+
+function parseSafeJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const sliced = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+        return sliced && typeof sliced === 'object' && !Array.isArray(sliced)
+          ? (sliced as Record<string, unknown>)
+          : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+app.get('/api/sandbox/capabilities', (_req, res) => {
+  res.json(getSandboxCapabilities());
+});
+
+app.post('/api/sandbox/analyze', (_req, res) => {
+  try {
+    const caps = getSandboxCapabilities();
+    const report = analyzeCodebase(__dirname, caps);
+    res.json(report);
+  } catch (err) {
+    console.error('Fehler in /api/sandbox/analyze:', err);
+    res.status(500).json({ error: 'Codeanalyse konnte nicht durchgeführt werden.' });
+  }
+});
+
+app.post('/api/sandbox/propose', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Änderungsvorschlag benötigt GEMINI_API_KEY auf dem Server.',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const targetFile = typeof body.targetFile === 'string' ? body.targetFile.trim() : '';
+  const goal = sanitizeText(body.goal, 400);
+
+  if (!isAllowlistedPatchFile(targetFile)) {
+    res.status(403).json({
+      error: `Datei „${targetFile || '(leer)'}“ ist in Stufe 3.5 schreibgeschützt. ${SANDBOX_CORE_GUARDED_NOTE}`,
+    });
+    return;
+  }
+  if (goal.length < 6) {
+    res.status(400).json({ error: 'Bitte beschreibe kurz das gewünschte Verbesserungsziel.' });
+    return;
+  }
+
+  const source = readAllowlistedFile(__dirname, targetFile);
+  if (!source) {
+    res.status(404).json({ error: `Zieldatei „${targetFile}“ wurde nicht gefunden.` });
+    return;
+  }
+
+  const beforeHash = computeProductiveSourceHash(__dirname);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 18_000);
+  const raceAbort = <T,>(task: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Proposal timeout aborted', 'AbortError'));
+      ctrl.signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        (v) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (e) => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          reject(e);
+        }
+      );
+    });
+
+  try {
+    const schema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        rationale: { type: 'string' },
+        expectedBenefit: { type: 'string' },
+        impactSummary: { type: 'string' },
+        riskLevel: { type: 'string', enum: ['low', 'medium', 'high'] },
+        dependenciesAffected: { type: 'array', items: { type: 'string' } },
+        hunks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              filePath: { type: 'string' },
+              search: { type: 'string' },
+              replace: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['filePath', 'search', 'replace', 'reason'],
+          },
+        },
+      },
+      required: [
+        'title',
+        'rationale',
+        'expectedBenefit',
+        'impactSummary',
+        'riskLevel',
+        'dependenciesAffected',
+        'hunks',
+      ],
+    };
+
+    const interaction = await raceAbort(
+      ai.interactions.create(
+        {
+          model: getPreferredChatModel(),
+          system_instruction:
+            'Du bist ein vorsichtiger, präziser TypeScript-Entwickler (Deutsch, de-DE). ' +
+            'Schlage ausschließlich kleine, minimale, sichere Verbesserungen an der übergebenen Datei vor. ' +
+            'Verändere keine öffentlichen Funktionssignaturen so, dass bestehende Importe brechen. ' +
+            'Nutze kein eval, new Function, fs, child_process, process.env, Netzwerkaufrufe oder HTML-Injektion. ' +
+            'Jeder `search`-Block muss ZEICHENGETREU und EINDEUTIG in der übergebenen Datei vorkommen. ' +
+            'Antworte ausschließlich als valides JSON.',
+          input:
+            `Ziel-Datei: ${targetFile}\nVerbesserungsziel: ${goal}\n\n` +
+            `Aktueller Dateiinhalt:\n\`\`\`ts\n${source.slice(0, 24000)}\n\`\`\``,
+          response_format: schema,
+          store: false,
+        },
+        { signal: ctrl.signal }
+      )
+    );
+
+    const raw = (interaction.output_text ?? '').trim();
+    const parsed = parseSafeJsonObject(raw);
+    if (!parsed) {
+      res.status(502).json({ error: 'Ungültige JSON-Antwort beim Erzeugen des Vorschlags.' });
+      return;
+    }
+
+    const rawHunks: unknown[] = Array.isArray(parsed.hunks) ? parsed.hunks : [];
+    const hunks: SandboxPatchHunk[] = rawHunks
+      .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object'))
+      .slice(0, 6)
+      .map((h: Record<string, unknown>) => ({
+        filePath: typeof h.filePath === 'string' && h.filePath.trim() ? h.filePath.trim() : targetFile,
+        search: typeof h.search === 'string' ? h.search : '',
+        replace: typeof h.replace === 'string' ? h.replace : '',
+        reason: sanitizeText(h.reason, 220) || 'Minimale Verbesserung.',
+      }));
+
+    const validation = validatePatchHunks(__dirname, hunks);
+    const originals = new Map<string, string>();
+    for (const f of validation.changedFiles) {
+      const orig = readAllowlistedFile(__dirname, f);
+      if (orig !== null) originals.set(f, orig);
+    }
+    const unifiedDiff = validation.ok
+      ? generateUnifiedDiff(originals, validation.patchedContents)
+      : '';
+
+    const afterHash = computeProductiveSourceHash(__dirname);
+    if (afterHash !== beforeHash) {
+      res.status(500).json({ error: 'Integritätswarnung: Produktivdateien haben sich verändert.' });
+      return;
+    }
+
+    const riskLevel =
+      parsed.riskLevel === 'high' || parsed.riskLevel === 'medium' ? parsed.riskLevel : 'low';
+
+    const proposal: SandboxChangeProposal = {
+      id: `sprop_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      title: sanitizeText(parsed.title, 120) || `Verbesserung an ${path.posix.basename(targetFile)}`,
+      rationale: sanitizeText(parsed.rationale, 450) || goal,
+      targetFile,
+      impactSummary: sanitizeText(parsed.impactSummary, 350) || 'Änderung bleibt auf die Sandbox-Kopie beschränkt.',
+      riskLevel,
+      expectedBenefit: sanitizeText(parsed.expectedBenefit, 320) || 'Verbesserte Klarheit oder Robustheit.',
+      dependenciesAffected: Array.isArray(parsed.dependenciesAffected)
+        ? parsed.dependenciesAffected.map((d: unknown) => sanitizeText(d, 120)).filter(Boolean).slice(0, 8)
+        : [targetFile],
+      hunks,
+      unifiedDiff,
+      validationOk: validation.ok,
+      validationErrors: validation.errors,
+      createdAt: new Date().toISOString(),
+      origin: 'ai-generated',
+    };
+
+    res.json(proposal);
+  } catch (err) {
+    console.error('Fehler in /api/sandbox/propose:', err);
+    if (ctrl.signal.aborted) {
+      res.status(504).json({ error: 'Zeitüberschreitung beim Entwerfen des Vorschlags (18 s).' });
+      return;
+    }
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+app.post('/api/sandbox/run', async (req, res) => {
+  if (sandboxRunInFlight) {
+    res.status(429).json({
+      error: 'Ein anderer Sandbox-Lauf ist gerade aktiv. Bitte kurz warten.',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const proposal = body.proposal as SandboxChangeProposal | undefined;
+  const autoRepair = Boolean(body.autoRepair);
+  const runBuild = body.runBuild !== false;
+  const requestedMaxRepairs = Number(body.maxRepairAttempts);
+  const maxRepairs = Number.isFinite(requestedMaxRepairs)
+    ? Math.max(0, Math.min(MAX_SANDBOX_REPAIR_ATTEMPTS, Math.floor(requestedMaxRepairs)))
+    : 2;
+
+  if (!proposal || !Array.isArray(proposal.hunks)) {
+    res.status(400).json({ error: 'Ungültiger Sandbox-Vorschlag (Hunks fehlen).' });
+    return;
+  }
+
+  sandboxRunInFlight = true;
+  const startedAt = new Date().toISOString();
+  const runStart = Date.now();
+  const repairAttempts: SandboxRepairAttempt[] = [];
+  let repairApiCallsUsed = 0;
+
+  try {
+    let activeHunks: SandboxPatchHunk[] = proposal.hunks.slice(0, 10);
+    let outcome = await runSandboxWithIntegrityCheck({
+      projectRoot: __dirname,
+      hunks: activeHunks,
+      runBuild,
+    });
+
+    const seenErrors = new Set<string>();
+    const ai = getGeminiClient();
+
+    // Bounded autonomous repair loop (strict max retries + repeated-error stop)
+    if (autoRepair && !outcome.passed && !outcome.timedOut && outcome.changedFiles.length > 0 && maxRepairs > 0) {
+      const targetFile = proposal.targetFile;
+      if (isAllowlistedPatchFile(targetFile)) {
+        const origContent = readAllowlistedFile(__dirname, targetFile);
+        if (origContent) {
+          for (let attempt = 1; attempt <= maxRepairs; attempt++) {
+            const errorSig = outcome.firstErrorText.trim().slice(0, 300);
+            if (!errorSig) break;
+            if (seenErrors.has(errorSig)) {
+              repairAttempts.push({
+                attempt,
+                triggerError: errorSig,
+                diagnosis: 'Identischer Fehler trat wiederholt auf — Schleifenschutz hat abgebrochen.',
+                appliedHunks: [],
+                passed: false,
+                durationMs: 0,
+                stoppedReason: 'repeated-error',
+              });
+              break;
+            }
+            seenErrors.add(errorSig);
+
+            if (!ai) {
+              repairAttempts.push({
+                attempt,
+                triggerError: errorSig,
+                diagnosis: 'GEMINI_API_KEY fehlt — keine KI-Korrektur möglich.',
+                appliedHunks: [],
+                passed: false,
+                durationMs: 0,
+                stoppedReason: 'api-unavailable',
+              });
+              break;
+            }
+
+            const repairStart = Date.now();
+            const ctrl = new AbortController();
+            const rTimer = setTimeout(() => ctrl.abort(), 14_000);
+            let nextHunks: SandboxPatchHunk[] = [];
+            let diagnosis = '';
+            try {
+              repairApiCallsUsed++;
+              const rSchema = {
+                type: 'object',
+                properties: {
+                  diagnosis: { type: 'string' },
+                  hunks: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        filePath: { type: 'string' },
+                        search: { type: 'string' },
+                        replace: { type: 'string' },
+                        reason: { type: 'string' },
+                      },
+                      required: ['filePath', 'search', 'replace', 'reason'],
+                    },
+                  },
+                },
+                required: ['diagnosis', 'hunks'],
+              };
+              const interaction = await ai.interactions.create(
+                {
+                  model: getPreferredChatModel(),
+                  system_instruction:
+                    'Behebe den gemeldeten TypeScript-, Build- oder Testfehler. ' +
+                    'WICHTIG: Deine `search`-Blöcke müssen ZEICHENGETREU in der unten stehenden ORIGINALDATEI vorkommen (NICHT in der bereits gepatchten Version). ' +
+                    'Wenn der Fehler durch den bisherigen Hunk verursacht wurde, übernimm dessen `search`-Block exakt und liefere in `replace` die korrigierte Fassung. ' +
+                    'Keine unsicheren APIs. Antworte nur als JSON.',
+                  input:
+                    `Datei: ${targetFile}\nFehlerlog:\n${errorSig}\n\n` +
+                    `Bisherige Hunks (die den Fehler ausgelöst haben):\n${JSON.stringify(activeHunks).slice(0, 4000)}\n\n` +
+                    `ORIGINALDATEI (exakte Referenz für search):\n\`\`\`ts\n${origContent.slice(0, 22000)}\n\`\`\``,
+                  response_format: rSchema,
+                  store: false,
+                },
+                { signal: ctrl.signal }
+              );
+              const parsed = parseSafeJsonObject((interaction.output_text ?? '').trim());
+              diagnosis = sanitizeText(parsed?.diagnosis, 260) || 'Korrekturversuch angewendet.';
+              const rh: unknown[] = Array.isArray(parsed?.hunks) ? parsed.hunks : [];
+              nextHunks = rh
+                .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object'))
+                .slice(0, 6)
+                .map((h: Record<string, unknown>) => ({
+                  filePath: typeof h.filePath === 'string' && h.filePath.trim() ? h.filePath.trim() : targetFile,
+                  search: typeof h.search === 'string' ? h.search : '',
+                  replace: typeof h.replace === 'string' ? h.replace : '',
+                  reason: sanitizeText(h.reason, 200) || `Korrektur #${attempt}`,
+                }));
+            } catch (err) {
+              repairAttempts.push({
+                attempt,
+                triggerError: errorSig,
+                diagnosis: err instanceof Error ? err.message : 'KI-Korrektur fehlgeschlagen.',
+                appliedHunks: [],
+                passed: false,
+                durationMs: Date.now() - repairStart,
+                stoppedReason: 'api-unavailable',
+              });
+              break;
+            } finally {
+              clearTimeout(rTimer);
+            }
+
+            const reVal = validatePatchHunks(__dirname, nextHunks);
+            if (!reVal.ok) {
+              repairAttempts.push({
+                attempt,
+                triggerError: errorSig,
+                diagnosis: `Korrektur abgelehnt: ${reVal.errors.join(' | ')}`,
+                appliedHunks: nextHunks,
+                passed: false,
+                durationMs: Date.now() - repairStart,
+                stoppedReason: 'validation-failed',
+              });
+              break;
+            }
+
+            activeHunks = nextHunks;
+            outcome = await runSandboxWithIntegrityCheck({
+              projectRoot: __dirname,
+              hunks: activeHunks,
+              runBuild,
+            });
+            repairAttempts.push({
+              attempt,
+              triggerError: errorSig,
+              diagnosis,
+              appliedHunks: activeHunks,
+              passed: outcome.passed,
+              durationMs: Date.now() - repairStart,
+              stoppedReason: outcome.passed
+                ? 'passed'
+                : attempt === maxRepairs
+                  ? 'max-attempts'
+                  : undefined,
+            });
+            if (outcome.passed) break;
+          }
+        }
+      }
+    }
+
+    const patchBlocked = outcome.steps.some((s) => s.step === 'patch' && !s.passed);
+    const status: SandboxRunReport['status'] = patchBlocked
+      ? 'blocked'
+      : outcome.timedOut
+        ? 'timeout'
+        : outcome.passed
+          ? 'passed'
+          : 'failed';
+
+    const risks: string[] = [];
+    if (!outcome.isolation.networkBlocked) risks.push('Netzwerkisolation konnte nicht bestätigt werden.');
+    if (!outcome.isolation.secretsStripped) risks.push('Umgebungsvariablen-Prüfung nicht vollständig bestanden.');
+    if (!outcome.isolation.productiveUnchanged) risks.push('KRITISCH: Produktiver Quellcode-Hash hat sich verändert!');
+    if (repairAttempts.length > 0) risks.push(`${repairAttempts.length} automatische(r) Korrekturversuch(e) wurden durchgeführt.`);
+    if (status === 'passed' && risks.length === 0) risks.push('Keine Regressionen in Typprüfung, Tests oder Build erkannt (nur Tier-A-Subprozess-Isolation).');
+
+    const report: SandboxRunReport = {
+      id: `srun_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      proposalId: proposal.id || 'manual',
+      proposalTitle: sanitizeText(proposal.title, 120) || 'Sandbox-Prüflauf',
+      targetFile: sanitizeText(proposal.targetFile, 160) || '(unbekannt)',
+      tier: outcome.tier,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      totalDurationMs: Date.now() - runStart,
+      status,
+      summary:
+        status === 'passed'
+          ? `Alle Sandbox-Prüfungen bestanden (${outcome.testsPassed ?? 0}/${outcome.testsTotal ?? 0} Brain-Tests). Produktivcode unverändert.`
+          : status === 'blocked'
+            ? 'Patch wurde vom Sicherheits-Validator vor der Ausführung blockiert.'
+            : status === 'timeout'
+              ? 'Sandbox-Lauf wurde nach Zeitlimit sauber beendet.'
+              : `Sandbox-Lauf fehlgeschlagen${repairAttempts.length > 0 ? ` (nach ${repairAttempts.length} Korrekturversuch(en))` : ''}.`,
+      steps: outcome.steps,
+      repairAttempts,
+      unifiedDiff: outcome.unifiedDiff,
+      changedFiles: outcome.changedFiles,
+      beforeTestsPassed: outcome.testsTotal,
+      beforeTestsTotal: outcome.testsTotal,
+      afterTestsPassed: outcome.testsPassed,
+      afterTestsTotal: outcome.testsTotal,
+      risks,
+      explanationDe:
+        proposal.rationale || 'Isolierte Prüfung einer vorgeschlagenen Brain-Modul-Änderung.',
+      isolation: outcome.isolation,
+      approvalStatus: 'pending-review',
+      applyBlockedReason:
+        'Produktive Übernahme ist in Stufe 3.5 strikt deaktiviert (nur Prüfung, Diff & Export; externes Git/CI-CD für dauerhaften Rollout nötig).',
+    };
+
+    res.json({ report, repairApiCallsUsed });
+  } catch (err) {
+    console.error('Fehler in /api/sandbox/run:', err);
+    res.status(500).json({ error: 'Sandbox-Lauf konnte nicht abgeschlossen werden.' });
+  } finally {
+    sandboxRunInFlight = false;
+  }
+});
+
+// Streaming chat endpoint (SSE)
+app.post('/api/chat', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      error:
+        'Der Online-Modus ist noch nicht eingerichtet (GEMINI_API_KEY fehlt auf dem Server). Prüfe Settings > Secrets.',
+    });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const rawMessages: unknown = body.messages;
+  const rawMemories: unknown = body.memories;
+  const rawOpeners: unknown = body.recentOpeners;
+  const personality: PersonalityInput | undefined =
+    body.personality && typeof body.personality === 'object' ? body.personality : undefined;
+  const requestedWebSearch = body.webSearch === 'on' ? 'on' : body.webSearch === 'off' ? 'off' : 'auto';
+  const voiceMode = body.voiceMode === true;
+  const brainContext = sanitizeText(body.brainContext, 2200) || null;
+
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    res.status(400).json({ error: 'Es wurde keine Nachricht übergeben.' });
+    return;
+  }
+
+  const messages: IncomingMessage[] = rawMessages
+    .slice(-18)
+    .map((m): IncomingMessage => {
+      const obj = m as { role?: unknown; content?: unknown };
+      const role: 'user' | 'assistant' = obj?.role === 'assistant' ? 'assistant' : 'user';
+      const content = sanitizeText(obj?.content, 4000);
+      return { role, content };
+    })
+    .filter((m) => m.content.length > 0);
+
+  if (messages.length === 0) {
+    res.status(400).json({ error: 'Die Nachricht darf nicht leer sein.' });
+    return;
+  }
+
+  const memories: IncomingMemory[] = Array.isArray(rawMemories)
+    ? rawMemories
+        .slice(0, 40)
+        .map((m) => {
+          const obj = m as { content?: unknown; category?: unknown };
+          return {
+            content: sanitizeText(obj?.content, 300),
+            category: sanitizeText(obj?.category, 40) || undefined,
+          };
+        })
+        .filter((m) => m.content.length > 0)
+    : [];
+
+  const recentOpeners: string[] = Array.isArray(rawOpeners)
+    ? rawOpeners
+        .slice(-6)
+        .map((s) => sanitizeText(s, 80))
+        .filter((s) => s.length > 0)
+    : [];
+
+  const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const weatherCity = extractWeatherCity(lastUserMsg);
+  const weatherReport =
+    weatherCity && requestedWebSearch !== 'off'
+      ? await fetchLiveWeatherDe(weatherCity)
+      : null;
+
+  // Use direct Open-Meteo API for weather (fast & accurate!) and Google Search for other current queries.
+  const useWebSearch =
+    !weatherReport &&
+    (requestedWebSearch === 'on' || (requestedWebSearch === 'auto' && detectWebSearchNeed(lastUserMsg)));
+
+  // Shared total deadline across client and server so retries never stack.
+  const defaultBudgetMs = useWebSearch ? 18000 : 14000;
+  const maxBudgetMs = useWebSearch ? 22000 : 18000;
+  const rawBudget = Number(body.budgetMs);
+  const effectiveBudgetMs =
+    Number.isFinite(rawBudget) && rawBudget > 0
+      ? Math.min(Math.max(Math.round(rawBudget), 3500), maxBudgetMs)
+      : defaultBudgetMs;
+  const allowFallback = body.allowFallback !== false;
+  const requestStartedAt = Date.now();
+  const requestDeadlineAt = requestStartedAt + effectiveBudgetMs;
+  const remainingMs = () => Math.max(0, requestDeadlineAt - Date.now());
+  const MIN_SERVER_FALLBACK_MS = 3500;
+  let attempts = 0;
+  let fallbackUsed = false;
+  const modelsTried: string[] = [];
+
+  const raceWithAbort = <T,>(task: Promise<T>, signal: AbortSignal): Promise<T> => {
+    if (signal.aborted) {
+      task.catch(() => {});
+      return Promise.reject(new DOMException('Request timeout aborted', 'AbortError'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new DOMException('Request timeout aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
+  // Build replay input steps for stateless multi-turn speed (store: false)
+  const inputSteps = messages.map((m) =>
+    m.role === 'user'
+      ? { type: 'user_input' as const, content: [{ type: 'text' as const, text: m.content }] }
+      : { type: 'model_output' as const, content: [{ type: 'text' as const, text: m.content }] }
+  );
+
+  // Unary JSON fallback mode when a proxy/browser interferes with SSE streaming
+  if (body.stream === false) {
+    try {
+      const systemInstruction = buildSystemInstruction(
+        personality,
+        memories,
+        recentOpeners,
+        voiceMode,
+        weatherReport?.summary,
+        brainContext
+      );
+
+      const runUnary = async (model: string, signal?: AbortSignal) =>
+        ai.interactions.create(
+          {
+            model,
+            input: inputSteps,
+            system_instruction: systemInstruction,
+            ...(model === 'gemini-helium'
+              ? { generation_config: { thinking_level: useWebSearch ? 'low' : 'minimal' } }
+              : {}),
+            ...(useWebSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+            store: false,
+          },
+          signal ? { signal } : undefined
+        );
+
+      const firstModel = getPreferredChatModel();
+      let interaction;
+      let usedModel = firstModel;
+      const primaryBudgetMs = Math.min(
+        useWebSearch ? 9500 : 7500,
+        Math.max(1500, remainingMs() - (allowFallback && firstModel === PRIMARY_CHAT_MODEL ? MIN_SERVER_FALLBACK_MS : 200))
+      );
+      const primaryCtrl = new AbortController();
+      const primaryTimer = setTimeout(() => primaryCtrl.abort(), primaryBudgetMs);
+      try {
+        attempts += 1;
+        modelsTried.push(firstModel);
+        interaction = await raceWithAbort(runUnary(firstModel, primaryCtrl.signal), primaryCtrl.signal);
+      } catch (err) {
+        const fbRemainingMs = remainingMs() - 250;
+        const shouldFallback =
+          allowFallback &&
+          firstModel === PRIMARY_CHAT_MODEL &&
+          fbRemainingMs >= MIN_SERVER_FALLBACK_MS &&
+          (isRateLimitError(err) || primaryCtrl.signal.aborted);
+        if (shouldFallback) {
+          if (isRateLimitError(err)) setPrimaryCooldownFromError(err);
+          fallbackUsed = true;
+          usedModel = FALLBACK_CHAT_MODEL;
+          const fbBudgetMs = Math.min(useWebSearch ? 8500 : 7000, fbRemainingMs);
+          console.warn(
+            `[chat/json] Fallback auf ${FALLBACK_CHAT_MODEL} nach ${Date.now() - requestStartedAt} ms (budget=${fbBudgetMs} ms)`
+          );
+          const fbCtrl = new AbortController();
+          const fbTimer = setTimeout(() => fbCtrl.abort(), fbBudgetMs);
+          try {
+            attempts += 1;
+            modelsTried.push(FALLBACK_CHAT_MODEL);
+            interaction = await raceWithAbort(runUnary(FALLBACK_CHAT_MODEL, fbCtrl.signal), fbCtrl.signal);
+          } finally {
+            clearTimeout(fbTimer);
+          }
+        } else {
+          throw err;
+        }
+      } finally {
+        clearTimeout(primaryTimer);
+      }
+
+      const sourcesByUrl = new Map<string, SourceCitation>();
+      if (weatherReport) {
+        sourcesByUrl.set(weatherReport.source.url, weatherReport.source);
+      }
+      for (const st of interaction.steps ?? []) {
+        for (const cite of extractCitationsFromStep(st)) {
+          if (!sourcesByUrl.has(cite.url)) sourcesByUrl.set(cite.url, cite);
+        }
+      }
+
+      const text = (interaction.output_text ?? '').trim();
+      if (!text) {
+        res.status(502).json({
+          error: 'Da kam gerade keine Antwort zurück. Versuch es einfach noch einmal.',
+          attempts,
+          fallbackUsed,
+          modelsTried,
+        });
+        return;
+      }
+
+      res.json({
+        text,
+        usedWebSearch: useWebSearch || Boolean(weatherReport),
+        model: usedModel,
+        sources: Array.from(sourcesByUrl.values()).slice(0, 6),
+        attempts,
+        fallbackUsed,
+        modelsTried,
+      });
+    } catch (err) {
+      console.error('Fehler in /api/chat (JSON-Fallback):', err);
+      const mapped = mapGeminiErrorDe(err);
+      res.status(mapped.status).json({
+        error: mapped.message,
+        attempts,
+        fallbackUsed,
+        modelsTried,
+      });
+    }
+    return;
+  }
+
+  // Set SSE headers immediately for lowest perceived latency
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  let clientClosed = false;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, remainingMs()));
+  // Keep-alive ping every 7s prevents iOS standalone PWA / proxies from closing idle SSE sockets.
+  const keepAliveId = setInterval(() => {
+    if (!res.writableEnded && !clientClosed) {
+      res.write(': ping\n\n');
+    }
+  }, 7000);
+
+  // IMPORTANT: In Node 18+/22+, req.on('close') fires as soon as the POST body
+  // is parsed by express.json() — NOT when the client disconnects!
+  // Always watch res.on('close') with !res.writableEnded for SSE streams.
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      controller.abort();
+    }
+  });
+
+  try {
+    sendEvent({
+      type: 'status',
+      mode: weatherReport ? 'weather' : useWebSearch ? 'search' : 'chat',
+      text: weatherReport
+        ? `Live-Wetter für ${weatherCity} geladen …`
+        : useWebSearch
+          ? 'Recherchiert im Web …'
+          : 'Leonie antwortet …',
+    });
+
+    const systemInstruction = buildSystemInstruction(
+      personality,
+      memories,
+      recentOpeners,
+      voiceMode,
+      weatherReport?.summary,
+      brainContext
+    );
+
+    const openStream = async (model: string, signal: AbortSignal) =>
+      ai.interactions.create(
+        {
+          model,
+          input: inputSteps,
+          system_instruction: systemInstruction,
+          ...(model === 'gemini-helium'
+            ? { generation_config: { thinking_level: useWebSearch ? 'low' : 'minimal' } }
+            : {}),
+          ...(useWebSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+          stream: true,
+          store: false,
+        },
+        { signal }
+      );
+
+    const sourcesByUrl = new Map<string, SourceCitation>();
+    if (weatherReport) {
+      sourcesByUrl.set(weatherReport.source.url, weatherReport.source);
+    }
+    let streamedChars = 0;
+    let fallbackText = '';
+    const firstModel = getPreferredChatModel();
+    let usedModel = firstModel;
+
+    const consumeStream = async (
+      stream: Awaited<ReturnType<typeof openStream>>,
+      onFirstDelta?: () => void
+    ) => {
+      for await (const event of stream) {
+        if (clientClosed) break;
+
+        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+          if (streamedChars === 0) onFirstDelta?.();
+          streamedChars += event.delta.text.length;
+          sendEvent({ type: 'delta', text: event.delta.text });
+        } else if (event.event_type === 'step.stop' && 'step' in event && event.step) {
+          for (const cite of extractCitationsFromStep(event.step)) {
+            if (!sourcesByUrl.has(cite.url)) {
+              sourcesByUrl.set(cite.url, cite);
+            }
+          }
+          // Fallback if a provider step emits full model_output text without deltas
+          const st = event.step as {
+            type?: string;
+            content?: Array<{ type?: string; text?: string }>;
+          };
+          if (streamedChars === 0 && st.type === 'model_output' && Array.isArray(st.content)) {
+            for (const block of st.content) {
+              if (block?.type === 'text' && typeof block.text === 'string') {
+                fallbackText += block.text;
+              }
+            }
+          }
+        } else if (event.event_type === 'interaction.completed' && 'interaction' in event) {
+          const interaction = event.interaction as {
+            output_text?: string;
+            steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+          };
+          const steps = interaction?.steps;
+          if (Array.isArray(steps)) {
+            for (const st of steps) {
+              for (const cite of extractCitationsFromStep(st)) {
+                if (!sourcesByUrl.has(cite.url)) {
+                  sourcesByUrl.set(cite.url, cite);
+                }
+              }
+            }
+          }
+          if (streamedChars === 0 && !fallbackText && typeof interaction?.output_text === 'string') {
+            fallbackText = interaction.output_text;
+          }
+        }
+      }
+    };
+
+    const primaryBudgetMs = Math.min(
+      useWebSearch ? 9500 : 7500,
+      Math.max(1500, remainingMs() - (allowFallback && firstModel === PRIMARY_CHAT_MODEL ? MIN_SERVER_FALLBACK_MS : 200))
+    );
+    const firstCtrl = new AbortController();
+    const onOuterAbort = () => firstCtrl.abort();
+    controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+    const firstTimer = setTimeout(() => firstCtrl.abort(), primaryBudgetMs);
+    try {
+      attempts += 1;
+      modelsTried.push(firstModel);
+      const runPrimary = async () => {
+        const interactionStream = await openStream(firstModel, firstCtrl.signal);
+        await consumeStream(interactionStream, () => clearTimeout(firstTimer));
+      };
+      await raceWithAbort(runPrimary(), firstCtrl.signal);
+    } catch (err) {
+      const fbRemainingMs = remainingMs() - 250;
+      const canFallback =
+        allowFallback &&
+        !clientClosed &&
+        streamedChars === 0 &&
+        firstModel === PRIMARY_CHAT_MODEL &&
+        !controller.signal.aborted &&
+        fbRemainingMs >= MIN_SERVER_FALLBACK_MS &&
+        (isRateLimitError(err) || firstCtrl.signal.aborted);
+      if (canFallback) {
+        if (isRateLimitError(err)) setPrimaryCooldownFromError(err);
+        fallbackUsed = true;
+        usedModel = FALLBACK_CHAT_MODEL;
+        const fbBudgetMs = Math.min(useWebSearch ? 8500 : 7000, fbRemainingMs);
+        console.warn(
+          `[chat/sse] Fallback auf ${FALLBACK_CHAT_MODEL} nach ${Date.now() - requestStartedAt} ms (budget=${fbBudgetMs} ms)`
+        );
+        const fbCtrl = new AbortController();
+        const onOuterFbAbort = () => fbCtrl.abort();
+        controller.signal.addEventListener('abort', onOuterFbAbort, { once: true });
+        const fbTimer = setTimeout(() => fbCtrl.abort(), fbBudgetMs);
+        try {
+          attempts += 1;
+          modelsTried.push(FALLBACK_CHAT_MODEL);
+          const runFallback = async () => {
+            const fbStream = await openStream(FALLBACK_CHAT_MODEL, fbCtrl.signal);
+            await consumeStream(fbStream, () => clearTimeout(fbTimer));
+          };
+          await raceWithAbort(runFallback(), fbCtrl.signal);
+        } finally {
+          clearTimeout(fbTimer);
+          controller.signal.removeEventListener('abort', onOuterFbAbort);
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      clearTimeout(firstTimer);
+      controller.signal.removeEventListener('abort', onOuterAbort);
+    }
+
+    if (!clientClosed) {
+      if (streamedChars === 0 && fallbackText.trim()) {
+        streamedChars = fallbackText.length;
+        sendEvent({ type: 'delta', text: fallbackText });
+      }
+      if (sourcesByUrl.size > 0) {
+        sendEvent({ type: 'sources', sources: Array.from(sourcesByUrl.values()).slice(0, 6) });
+      }
+      if (streamedChars === 0) {
+        sendEvent({
+          type: 'error',
+          message: 'Da kam gerade keine Antwort zurück. Versuch es einfach noch einmal.',
+          attempts,
+          fallbackUsed,
+          modelsTried,
+        });
+      } else {
+        sendEvent({
+          type: 'done',
+          usedWebSearch: useWebSearch || Boolean(weatherReport),
+          model: usedModel,
+          attempts,
+          fallbackUsed,
+          modelsTried,
+        });
+      }
+    }
+  } catch (err) {
+    if (!clientClosed) {
+      console.error('Fehler in /api/chat:', err);
+      const mapped = mapGeminiErrorDe(err);
+      sendEvent({
+        type: 'error',
+        message: mapped.message,
+        attempts,
+        fallbackUsed,
+        modelsTried,
+      });
+    }
+  } finally {
+    clearTimeout(timeoutId);
+    clearInterval(keepAliveId);
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// Fast, non-blocking personal memory extraction (strictly factual, never invents)
+app.post('/api/memory/extract', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.json({ memories: [] });
+    return;
+  }
+
+  const userMessage = sanitizeText(req.body?.userMessage, 1500);
+  const existingMemories = Array.isArray(req.body?.existingMemories)
+    ? req.body.existingMemories
+        .slice(0, 40)
+        .map((s: unknown) => sanitizeText(s, 200))
+        .filter(Boolean)
+    : [];
+
+  if (userMessage.length < 12) {
+    res.json({ memories: [] });
+    return;
+  }
+
+  try {
+    const existingText = existingMemories.length > 0 ? existingMemories.join('\n- ') : 'keine';
+    const interaction = await ai.interactions.create({
+      model: PRIMARY_CHAT_MODEL,
+      input: `Analysiere ausschließlich diese neue Nutzernachricht und extrahiere 0 bis 2 dauerhaft wichtige persönliche Fakten oder Vorlieben (Name, Wohnort, Beruf, Auto, Musik, Filme, Hobbys, Beziehungen, Ziele, Geldthemen, Abneigungen).
+Regeln:
+- Nur Fakten, die der Nutzer EXPLIZIT selbst gesagt hat. Niemals raten, interpretieren oder erfinden!
+- Keine flüchtigen Aussagen wie "mir ist kalt", "ich gehe kurz duschen" oder bloße Fragen.
+- Nichts doppelt speichern, was schon existiert.
+- Schreibe jeden Fakt sehr knapp auf Deutsch in der dritten Person (z. B. "Fährt einen schwarzen Golf GTI", "Mag Science-Fiction-Filme").
+
+Bereits gespeichert:
+- ${existingText}
+
+Neue Nutzernachricht:
+"${userMessage}"`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            memories: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  content: { type: 'string' },
+                  category: {
+                    type: 'string',
+                    enum: [
+                      'Persönlich',
+                      'Alltag',
+                      'Musik & Film',
+                      'Autos & Reisen',
+                      'Geld & Job',
+                      'Beziehungen',
+                      'Sonstiges',
+                    ],
+                  },
+                },
+                required: ['content', 'category'],
+              },
+            },
+          },
+          required: ['memories'],
+        },
+      },
+      store: false,
+    });
+
+    const rawJson = interaction.output_text?.trim() || '{"memories":[]}';
+    const parsed = JSON.parse(rawJson) as { memories?: Array<{ content?: string; category?: string }> };
+    const clean = Array.isArray(parsed.memories)
+      ? parsed.memories
+          .slice(0, 2)
+          .map((m) => ({
+            content: sanitizeText(m?.content, 160),
+            category: sanitizeText(m?.category, 30) || 'Sonstiges',
+          }))
+          .filter((m) => m.content.length >= 4)
+      : [];
+    res.json({ memories: clean });
+  } catch {
+    res.json({ memories: [] });
+  }
+});
+
+// Natural German conversation starter from Leonie
+app.post('/api/starter', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({ error: 'Online-Modus nicht eingerichtet.' });
+    return;
+  }
+
+  const memories: IncomingMemory[] = Array.isArray(req.body?.memories)
+    ? req.body.memories
+        .slice(0, 20)
+        .map((m: unknown): IncomingMemory => {
+          const obj = m as { content?: unknown; category?: unknown };
+          return {
+            content: sanitizeText(obj?.content, 200),
+            category: sanitizeText(obj?.category, 30) || undefined,
+          };
+        })
+        .filter((m: IncomingMemory) => m.content.length > 0)
+    : [];
+
+  const personality: PersonalityInput | undefined =
+    req.body?.personality && typeof req.body.personality === 'object'
+      ? req.body.personality
+      : undefined;
+  const recentOpeners: string[] = Array.isArray(req.body?.recentOpeners)
+    ? req.body.recentOpeners.slice(-6).map((s: unknown) => sanitizeText(s, 80)).filter(Boolean)
+    : [];
+
+  const topicPool = [
+    'Alltag',
+    'Musik',
+    'Filme oder Serien',
+    'Wissenschaft',
+    'Geschichte',
+    'Beziehungen',
+    'Autos',
+    'Reisen',
+    'Geld',
+    'ein trockener Witz oder ein schräger Gedanke',
+  ];
+  const pickedTopic = topicPool[Math.floor(Math.random() * topicPool.length)];
+
+  try {
+    const runStarter = async (model: string, signal?: AbortSignal) =>
+      ai.interactions.create(
+        {
+          model,
+          input: `Starte von dir aus ganz locker ein Gespräch mit einem kurzen deutschen Einstieg (1–2 Sätze max). Thema als lockere Inspiration: ${pickedTopic}. Wenn eine gespeicherte Erinnerung wirklich gut passt, kannst du sie beiläufig erwähnen — erfinde aber nichts dazu.`,
+          system_instruction: buildSystemInstruction(personality, memories, recentOpeners, false),
+          ...(model === 'gemini-helium'
+            ? { generation_config: { thinking_level: 'minimal' } }
+            : {}),
+          store: false,
+        },
+        signal ? { signal } : undefined
+      );
+
+    const firstModel = getPreferredChatModel();
+    let interaction;
+    const stCtrl = new AbortController();
+    const stTimer = setTimeout(() => stCtrl.abort(), 12000);
+    try {
+      interaction = await runStarter(firstModel, stCtrl.signal);
+    } catch (err) {
+      if (firstModel === PRIMARY_CHAT_MODEL && (isRateLimitError(err) || stCtrl.signal.aborted)) {
+        if (isRateLimitError(err)) setPrimaryCooldownFromError(err);
+        const fbCtrl = new AbortController();
+        const fbTimer = setTimeout(() => fbCtrl.abort(), 12000);
+        try {
+          interaction = await runStarter(FALLBACK_CHAT_MODEL, fbCtrl.signal);
+        } finally {
+          clearTimeout(fbTimer);
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      clearTimeout(stTimer);
+    }
+
+    const text = interaction.output_text?.trim();
+    if (!text) {
+      res.status(502).json({ error: 'Kein Einstieg erhalten.' });
+      return;
+    }
+    res.json({ text });
+  } catch (err) {
+    const mapped = mapGeminiErrorDe(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+async function startServer() {
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) {
+          next();
+          return;
+        }
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`LEONIE Server läuft auf http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fehler beim Starten des Servers:', err);
+  process.exit(1);
+});

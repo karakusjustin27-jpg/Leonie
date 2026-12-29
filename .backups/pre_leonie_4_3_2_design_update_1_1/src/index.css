@@ -1,0 +1,233 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian: #050507;
+  --color-surface: #0B0C10;
+  --color-elevated: #12141B;
+  --color-elevated-hover: #191C25;
+  --color-alabaster: #F2EFEA;
+  --color-ash: #989DA8;
+  --color-muted-ink: #686E7A;
+  --color-accent: #A8202B;
+  --color-accent-hover: #C02835;
+  --color-crimson-soft: #E58E96;
+  --color-leonie-silver: #D6DCE6;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #050507;
+    color: #F2EFEA;
+    font-family: var(--font-sans);
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+    color-scheme: dark;
+  }
+
+  /* Prevent iOS Safari bounce scroll from shifting fixed chat shell */
+  body {
+    position: fixed;
+    inset: 0;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* Prevent iOS Safari auto-zoom on inputs */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+.chat-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+.chat-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+}
+
+.safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Lightweight GPU/stroke-friendly ECG animations */
+@keyframes ecg-trace-idle {
+  0%, 100% {
+    stroke-dashoffset: 0;
+    opacity: 0.72;
+  }
+  50% {
+    stroke-dashoffset: -12;
+    opacity: 0.96;
+  }
+}
+
+@keyframes ecg-trace-thinking {
+  0% {
+    stroke-dashoffset: 160;
+    opacity: 0.85;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes ecg-trace-speaking {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1.025);
+  }
+  70% {
+    opacity: 0.86;
+    transform: scale(1);
+  }
+}
+
+@keyframes ecg-heart-beat {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  16% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  32% {
+    transform: scale(1);
+    opacity: 0.88;
+  }
+}
+
+@keyframes voice-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.82;
+  }
+  50% {
+    transform: scale(1.045);
+    opacity: 1;
+  }
+}
+
+@keyframes caret-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.animate-ecg-idle {
+  animation: ecg-trace-idle 3.6s ease-in-out infinite;
+}
+
+.animate-ecg-thinking {
+  animation: ecg-trace-thinking 1.45s linear infinite;
+}
+
+.animate-ecg-speaking {
+  transform-origin: center;
+  animation: ecg-trace-speaking 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-ecg-heart {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ecg-heart-beat 3.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-voice-breathe {
+  animation: voice-breathe 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-caret {
+  animation: caret-pulse 0.9s ease-in-out infinite;
+}
+
+/* Custom sleek range slider */
+input[type="range"].leonie-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+  outline: none;
+}
+
+input[type="range"].leonie-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #B92531;
+  border: 2px solid #050507;
+  cursor: pointer;
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].leonie-slider::-webkit-slider-thumb:active {
+  transform: scale(1.12);
+}
+
+input[type="range"].leonie-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #B92531;
+  border: 2px solid #050507;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ecg-idle,
+  .animate-ecg-thinking,
+  .animate-ecg-speaking,
+  .animate-ecg-heart,
+  .animate-voice-breathe,
+  .animate-caret {
+    animation: none !important;
+  }
+}

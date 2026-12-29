@@ -1,0 +1,216 @@
+import type {
+  KnowledgeDomain,
+  KnowledgeEntry,
+} from '../../types/brain';
+import { KNOWLEDGE_DOMAINS } from '../../types/brain';
+import type { BrainMetaState } from './learningEngine';
+import { computeDecayScore, ensureCompetenceRecord } from './competenceEngine';
+
+export interface IdentifiedKnowledgeGap {
+  id: string;
+  topic: string;
+  domain: KnowledgeDomain;
+  urgencyScore: number; // 0 to 100
+  reasonDe: string;
+  category: 'decay' | 'mistake' | 'unverified' | 'domain-deficit' | 'persistent-gap';
+  existingEntryId?: string;
+  rawLastReviewedAt?: string;
+  rawDecayScore?: number;
+  rawMistakeCount?: number;
+  formulaBreakdownDe: string;
+  suggestedAction: 'review' | 'transfer-test' | 'remedial-learn' | 'deep-learn';
+}
+
+export interface GapAnalysisReport {
+  timestamp: string;
+  hasSufficientData: boolean;
+  statusReasonDe: string;
+  totalEntriesAnalyzed: number;
+  totalMistakesFound: number;
+  totalDueReviewsFound: number;
+  topGaps: IdentifiedKnowledgeGap[];
+  selectedGoal: IdentifiedKnowledgeGap | null;
+  justificationDe: string;
+  domainDistribution: Record<KnowledgeDomain, { total: number; verified: number; mastered: number }>;
+}
+
+/**
+ * Mathematically evaluates the real knowledge store and brain metadata.
+ * Strikt evidenzbasiert: Erfindet niemals Lücken, IDs oder Tests ohne reale Datenbankbasis.
+ */
+export function analyzeKnowledgeGaps(
+  knowledge: KnowledgeEntry[],
+  brainMeta?: Partial<BrainMetaState>
+): GapAnalysisReport {
+  const gaps: IdentifiedKnowledgeGap[] = [];
+  const domainDistribution = {} as Record<KnowledgeDomain, { total: number; verified: number; mastered: number }>;
+
+  for (const d of KNOWLEDGE_DOMAINS) {
+    domainDistribution[d] = { total: 0, verified: 0, mastered: 0 };
+  }
+
+  let totalMistakesFound = 0;
+  let totalDueReviewsFound = 0;
+
+  // 1. Analyze existing knowledge entries
+  for (const entry of knowledge) {
+    const comp = ensureCompetenceRecord(entry);
+    const decay = computeDecayScore(comp.lastReviewedAt);
+    const mistakeCount = comp.mistakesLogged.length;
+
+    totalMistakesFound += mistakeCount;
+    if (decay > 0.45) totalDueReviewsFound++;
+
+    // Track domain distribution
+    if (domainDistribution[entry.domain]) {
+      domainDistribution[entry.domain].total++;
+      if (comp.level === 'verified') domainDistribution[entry.domain].verified++;
+      if (comp.level === 'mastered') domainDistribution[entry.domain].mastered++;
+    }
+
+    // A. Priority 1: Serious mistake accumulation
+    if (mistakeCount > 0) {
+      const urgency = Math.min(100, Math.round(50 + mistakeCount * 20 + decay * 20));
+      gaps.push({
+        id: `gap_err_${entry.id}`,
+        topic: entry.title,
+        domain: entry.domain,
+        urgencyScore: urgency,
+        category: 'mistake',
+        reasonDe: `${mistakeCount} ungelöste(r) oder wiederholte(r) Fehler protokolliert. Zuletzt korrigiert: „${comp.mistakesLogged[0]?.mistake || 'Korrektur offen'}“.`,
+        existingEntryId: entry.id,
+        rawLastReviewedAt: comp.lastReviewedAt,
+        rawDecayScore: decay,
+        rawMistakeCount: mistakeCount,
+        formulaBreakdownDe: `Basis 50 + Fehler (${mistakeCount} * 20) + Decay (${(decay * 20).toFixed(0)}) = ${urgency}/100`,
+        suggestedAction: 'remedial-learn',
+      });
+    }
+
+    // B. Priority 2: High decay (spaced repetition due / 48h rule)
+    if (decay > 0.45) {
+      const levelBonus = comp.level === 'mastered' ? 10 : 20;
+      const urgency = Math.min(100, Math.round(decay * 70 + levelBonus));
+      const daysSince = Math.round((Date.now() - new Date(comp.lastReviewedAt).getTime()) / (1000 * 3600 * 24));
+      gaps.push({
+        id: `gap_decay_${entry.id}`,
+        topic: entry.title,
+        domain: entry.domain,
+        urgencyScore: urgency,
+        category: 'decay',
+        reasonDe: `Hoher Wissenszerfall (Decay-Score: ${(decay * 100).toFixed(0)}%). Seit ${daysSince} Tagen (${comp.lastReviewedAt.slice(0, 10)}) nicht mehr überprüft.`,
+        existingEntryId: entry.id,
+        rawLastReviewedAt: comp.lastReviewedAt,
+        rawDecayScore: decay,
+        rawMistakeCount: mistakeCount,
+        formulaBreakdownDe: `Decay (${(decay * 70).toFixed(0)}) + Level-Bonus (${levelBonus}) = ${urgency}/100`,
+        suggestedAction: comp.level === 'verified' || comp.level === 'mastered' ? 'transfer-test' : 'review',
+      });
+    }
+
+    // C. Priority 3: Lack of practical evidence on theoretical entry
+    if (comp.level === 'learned' && comp.appliedTasks.length === 0 && comp.verifiedQuizzes.length === 0) {
+      gaps.push({
+        id: `gap_evidence_${entry.id}`,
+        topic: entry.title,
+        domain: entry.domain,
+        urgencyScore: 45,
+        category: 'unverified',
+        reasonDe: 'Theoretisches Grundwissen vorhanden, jedoch fehlen praktische Nachweise und Tests.',
+        existingEntryId: entry.id,
+        rawLastReviewedAt: comp.lastReviewedAt,
+        rawDecayScore: decay,
+        rawMistakeCount: mistakeCount,
+        formulaBreakdownDe: 'Konstante Einstufung für ungeprüfte Theoriemodule = 45/100',
+        suggestedAction: 'transfer-test',
+      });
+    }
+  }
+
+  // 2. Check queued tasks and persistent gaps from brainMeta
+  if (brainMeta?.tasks) {
+    for (const t of brainMeta.tasks) {
+      if (t.persistentGap) {
+        gaps.push({
+          id: `gap_task_${t.id}`,
+          topic: t.question,
+          domain: t.domain,
+          urgencyScore: 88,
+          category: 'persistent-gap',
+          reasonDe: `Hartnäckige Wissenslücke mit ${t.attempts || 2} Fehlversuchen in der Aufgabenbearbeitung.`,
+          existingEntryId: t.id,
+          rawMistakeCount: t.attempts || 2,
+          formulaBreakdownDe: `Hartnäckige Lücke (${t.attempts || 2} Fehlversuche) = 88/100`,
+          suggestedAction: 'remedial-learn',
+        });
+      }
+    }
+  }
+
+  // 3. Structural domain deficit: Only if total knowledge is non-empty and one domain has zero entries while others have knowledge
+  const totalEntries = knowledge.length;
+  if (totalEntries >= 4) {
+    const emptyDomains = KNOWLEDGE_DOMAINS.filter((d) => (domainDistribution[d]?.total || 0) === 0);
+    if (emptyDomains.length > 0) {
+      const weakest = emptyDomains[0];
+      gaps.push({
+        id: `gap_domain_${weakest}`,
+        topic: `Grundlagenaufbau im Fachbereich ${weakest}`,
+        domain: weakest,
+        urgencyScore: 40,
+        category: 'domain-deficit',
+        reasonDe: `Fachbereich ${weakest} weist 0 Einträge auf, während andere Gebiete bereits erschlossen sind.`,
+        formulaBreakdownDe: 'Strukturelles Fachbereichsdefizit = 40/100',
+        suggestedAction: 'deep-learn',
+      });
+    }
+  }
+
+  // Sort gaps strictly by urgency descending
+  const sortedGaps = gaps.sort((a, b) => b.urgencyScore - a.urgencyScore);
+
+  // Determine if sufficient data exists for an evidence-based gap analysis
+  const hasSubstantialIssues = totalMistakesFound > 0 || totalDueReviewsFound > 0 || sortedGaps.some((g) => g.urgencyScore >= 60);
+  const hasSufficientData = totalEntries >= 1 && hasSubstantialIssues;
+
+  // Only expose gaps if sufficient evidence/issues justify them
+  const topGaps = hasSufficientData ? sortedGaps.slice(0, 3) : [];
+  const selectedGoal = topGaps[0] || null;
+
+  let statusReasonDe = '';
+  let justificationDe = '';
+
+  if (totalEntries === 0) {
+    statusReasonDe = 'Wissensspeicher ist vollkommen leer (0 Einträge). Keine fundierte mathematische Analyse möglich.';
+    justificationDe = 'Keine Einträge im Speicher vorhanden.';
+  } else if (!hasSubstantialIssues) {
+    statusReasonDe = `Aktuell liegen keine ausreichenden Daten für eine fundierte Lückenanalyse vor: Es gibt 0 dokumentierte Fehler und 0 fällige Reviews unter den ${totalEntries} gespeicherten Einträgen.`;
+    justificationDe = `Alle ${totalEntries} vorhandenen Wissenseinträge sind stabil, frisch überprüft oder weisen keine Fehlversuche auf.`;
+  } else if (selectedGoal) {
+    statusReasonDe = `${topGaps.length} konkrete Lücke(n) mit mathematischem Handlungsbedarf identifiziert.`;
+    if (selectedGoal.category === 'mistake') {
+      justificationDe = `Priorität 1: Korrektur vor Neuwissen. Für „${selectedGoal.topic}“ (ID: ${selectedGoal.existingEntryId || 'N/A'}) wurden dokumentierte Fehler festgestellt (Dringlichkeit: ${selectedGoal.urgencyScore}/100, ${selectedGoal.formulaBreakdownDe}).`;
+    } else if (selectedGoal.category === 'persistent-gap') {
+      justificationDe = `Priorität 1: Lösung der hartnäckigen Lücke „${selectedGoal.topic}“ (Dringlichkeit: ${selectedGoal.urgencyScore}/100) zur Absicherung des Logikfundaments.`;
+    } else if (selectedGoal.category === 'decay') {
+      justificationDe = `Priorität 1: Reaktivierung von veraltetem Wissen für „${selectedGoal.topic}“ (ID: ${selectedGoal.existingEntryId || 'N/A'}, Dringlichkeit: ${selectedGoal.urgencyScore}/100, ${selectedGoal.formulaBreakdownDe}).`;
+    } else if (selectedGoal.category === 'domain-deficit') {
+      justificationDe = `Priorität 1: Schließen des Fachbereichsdefizits in „${selectedGoal.domain}“ (Dringlichkeit: ${selectedGoal.urgencyScore}/100).`;
+    } else {
+      justificationDe = `Priorität 1: Praktische Überprüfung für „${selectedGoal.topic}“ (ID: ${selectedGoal.existingEntryId || 'N/A'}, Dringlichkeit: ${selectedGoal.urgencyScore}/100).`;
+    }
+  }
+
+  return {
+    timestamp: new Date().toISOString(),
+    hasSufficientData,
+    statusReasonDe,
+    totalEntriesAnalyzed: totalEntries,
+    totalMistakesFound,
+    totalDueReviewsFound,
+    topGaps,
+    selectedGoal,
+    justificationDe,
+    domainDistribution,
+  };
+}

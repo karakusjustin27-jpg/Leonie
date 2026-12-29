@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="52%" r="56%">
+      <stop offset="0%" stop-color="#22070B" />
+      <stop offset="62%" stop-color="#0B0608" />
+      <stop offset="100%" stop-color="#050507" />
+    </radialGradient>
+    <linearGradient id="ecgStroke" x1="44" y1="266" x2="468" y2="266" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B1117" />
+      <stop offset="28%" stop-color="#991B1B" />
+      <stop offset="50%" stop-color="#D92638" />
+      <stop offset="72%" stop-color="#991B1B" />
+      <stop offset="100%" stop-color="#5B1117" />
+    </linearGradient>
+    <linearGradient id="heartFill" x1="400" y1="77" x2="436" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C81E32" />
+      <stop offset="100%" stop-color="#881324" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep pitch-black background -->
+  <rect width="512" height="512" rx="112" fill="#050507" />
+  <rect width="512" height="512" rx="112" fill="url(#bgGlow)" />
+
+  <!-- Subtle precision horizon hairlines -->
+  <line x1="44" y1="266" x2="468" y2="266" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="1.5" />
+
+  <!-- Soft crimson ECG aura -->
+  <path
+    d="M44 266 H142 C154 266 158 248 170 248 C182 248 186 266 198 266 H214 L226 292 L256 138 L286 364 L308 266 H326 C340 266 346 232 362 232 C378 232 384 266 400 266 H468"
+    stroke="#991B1B"
+    stroke-opacity="0.26"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Primary fine dark-red ECG pulse -->
+  <path
+    d="M44 266 H142 C154 266 158 248 170 248 C182 248 186 266 198 266 H214 L226 292 L256 138 L286 364 L308 266 H326 C340 266 346 232 362 232 C378 232 384 266 400 266 H468"
+    stroke="url(#ecgStroke)"
+    stroke-width="10"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Delicate inner core highlight on QRS complex -->
+  <path
+    d="M214 266 L226 292 L256 138 L286 364 L308 266"
+    stroke="#FCA5A5"
+    stroke-opacity="0.32"
+    stroke-width="2.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Discreet small red heart in the upper-right corner -->
+  <path
+    d="M418 112 C418 112 400 100.5 400 88.5 C400 82 405 77 411 77 C414.6 77 417.1 78.9 418 81.2 C418.9 78.9 421.4 77 425 77 C431 77 436 82 436 88.5 C436 100.5 418 112 418 112 Z"
+    fill="url(#heartFill)"
+  />
+</svg>
